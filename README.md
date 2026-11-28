@@ -16,14 +16,14 @@ GOTOOLCHAIN=local make check
 ./bin/agentflow-api
 ```
 
-`make check` 运行格式检查、vet、测试、竞态检查和构建烟测。`make fmt` 写入 Go 格式。`make smoke` 单独构建并在 5 秒内验证入口正常退出。真实密钥通过运行环境注入，本地配置文件由 Git 忽略。每张任务卡先审批，实施后独立审查。
+`make check` 运行格式检查、vet、测试、竞态检查和构建烟测。`make fmt` 写入 Go 格式。`make smoke` 单独构建并在 5 秒内验证入口正常退出。开发流程见 [AGENTS.md](AGENTS.md)。
 
 ## 入口
 - docs/PRD.md：范围与验收目标
 - docs/ARCHITECTURE.md：模块、调用链及依赖规则
 - docs/DATA_AND_API.md：数据与 API 契约草案
 - docs/ROADMAP.md：顺序、依赖和里程碑
-- docs/TESTING.md：测试矩阵、压测与报告
+- docs/TESTING.md：测试与验收
 - docs/adr/0001-initial-decisions.md：待确认决策
 - docs/tasks/：逐项开发卡
 - PROMPTS.md：设计、实施、审查、验收的指令模板
