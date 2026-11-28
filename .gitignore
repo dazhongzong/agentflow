@@ -1,0 +1,18 @@
+# 本地配置
+.env
+.env.*
+!.env.example
+
+# 构建和测试产物
+/bin/
+*.test
+*.out
+*.prof
+/coverage/
+
+# IDE 和编辑器
+.idea/
+.vscode/
+*.swp
+*.swo
+*~

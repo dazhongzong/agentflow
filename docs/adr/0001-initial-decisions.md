@@ -1,0 +1,23 @@
+# ADR-0001 初始技术选择（Proposed）
+## 负责人已确定的架构与选型
+
+- 模块化单体，初期禁止拆分微服务或引入服务间 RPC。API 单进程起步，AF-12 在同一仓库加入 worker。
+- Gin 提供 HTTP API，核心逻辑优先使用 Go 标准库。GORM 访问 PostgreSQL，关键事务可用参数化 SQL。golang-migrate 执行版本化显式 SQL 迁移。Redis 使用 go-redis 和有界 Lua。
+- PostgreSQL 是业务数据的最终事实来源。Redis 负责缓存、限流和并发协调，AF-12 基于 PostgreSQL 事务 outbox 引入 Redis Streams 异步投递。
+- 采用自研有界单 Agent 循环。Agent 所有模型调用经过 LLM Gateway。工具须进入白名单并通过服务端租户权限检查，默认只读。写工具还须取得绑定租户、run、tool、规范化参数哈希与有效期的一次性人工审批。MCP 采用经验证的 SDK 和固定白名单服务。
+- Docker Compose 在 AF-01 引入，用于本地 PostgreSQL 和 Redis。AF-15 扩展 Compose 并首次引入 Kubernetes。
+- Mock Provider 先行。真实兼容 Provider 按 PRD 验证，实际调用须经负责人授权并设置费用上限，凭据由环境注入。MiniLLM 作为 AF-17 可选 Gateway Provider，独立于 Gateway MVP 的交付与验收，按已验证的服务能力接入。
+
+## AF-00 版本建议，待实施审批
+
+建议本地与 CI 固定使用 Go `1.27.4`。[Go 官方发布记录](https://go.dev/doc/devel/release)确认该版本于 2026-11-10 发布。WSL 当前实测为 `go1.18.1 linux/amd64`，在 AF-00 最小构建验收前需准备建议工具链。
+
+| 组件 | 候选版本 | 上游声明的最低 Go 版本 |
+|---|---|---|
+| `github.com/gin-gonic/gin` | `v1.12.0` | [`1.25.0`](https://raw.githubusercontent.com/gin-gonic/gin/v1.12.0/go.mod) |
+| `gorm.io/gorm` | `v1.31.2` | [`1.18`](https://raw.githubusercontent.com/go-gorm/gorm/v1.31.2/go.mod) |
+| `gorm.io/driver/postgres` | `v1.6.2` | [`1.25.0`](https://raw.githubusercontent.com/go-gorm/postgres/v1.6.2/go.mod) |
+| `github.com/golang-migrate/migrate/v4` | `v4.20.1` | [`1.25.11`](https://raw.githubusercontent.com/golang-migrate/migrate/v4.20.1/go.mod) |
+| `github.com/redis/go-redis/v9` | `v9.24.0` | [`1.26.0`](https://raw.githubusercontent.com/redis/go-redis/v9.24.0/go.mod) |
+
+Go `1.27.4` 满足上述模块的声明要求。AF-01 首次引入各组件时固定批准版本，并验证完整依赖解析、构建、迁移和连接。AF-00 仅建立 Go 工程骨架。ADR 在负责人批准后标记为 Accepted。
