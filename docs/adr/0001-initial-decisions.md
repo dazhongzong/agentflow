@@ -8,9 +8,9 @@
 - Docker Compose 在 AF-01 引入，用于本地 PostgreSQL 和 Redis。AF-15 扩展 Compose 并首次引入 Kubernetes。
 - Mock Provider 先行。真实兼容 Provider 按 PRD 验证，实际调用须经负责人授权并设置费用上限，凭据由环境注入。MiniLLM 作为 AF-17 可选 Gateway Provider，独立于 Gateway MVP 的交付与验收，按已验证的服务能力接入。
 
-## AF-00 版本建议，待实施审批
+## Go 工具链与依赖版本
 
-建议本地与 CI 固定使用 Go `1.27.4`。[Go 官方发布记录](https://go.dev/doc/devel/release)确认该版本于 2026-11-10 发布。WSL 当前实测为 `go1.18.1 linux/amd64`，在 AF-00 最小构建验收前需准备建议工具链。
+本地和 CI 固定使用 Go `1.27.4`，WSL2 实测 `go1.27.4 linux/amd64`。[Go 官方发布记录](https://go.dev/doc/devel/release)
 
 | 组件 | 候选版本 | 上游声明的最低 Go 版本 |
 |---|---|---|
@@ -20,4 +20,4 @@
 | `github.com/golang-migrate/migrate/v4` | `v4.20.1` | [`1.25.11`](https://raw.githubusercontent.com/golang-migrate/migrate/v4.20.1/go.mod) |
 | `github.com/redis/go-redis/v9` | `v9.24.0` | [`1.26.0`](https://raw.githubusercontent.com/redis/go-redis/v9.24.0/go.mod) |
 
-Go `1.27.4` 满足上述模块的声明要求。AF-01 首次引入各组件时固定批准版本，并验证完整依赖解析、构建、迁移和连接。AF-00 仅建立 Go 工程骨架。ADR 在负责人批准后标记为 Accepted。
+Go `1.27.4` 满足上述模块的声明要求。AF-01A 批准引入 Gin v1.12.0。其余候选组件留待对应任务审批和验证。ADR 在负责人批准后标记为 Accepted。
