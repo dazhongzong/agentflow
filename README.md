@@ -4,11 +4,11 @@ AgentFlow 是基于 Go 的模块化单体项目，面向 AI Agent 执行和 LLM 
 
 ## 当前阶段
 
-AF-00 提供工程骨架。运行 `cmd/api` 生成的二进制会打印启动信息并退出。服务层、依赖环境和其他阶段请参阅路线图。
+AF-01A 提供本地 HTTP 服务基础设施，包含健康探针、请求 ID、结构化访问日志和优雅退出。
 
 ## 本地检查
 
-在 WSL2 Ubuntu 22.04 的项目根目录使用 Go 1.27.4、GNU Make 和 C 编译器。竞态检查需要 C 编译器。
+在 WSL2 Ubuntu 22.04 的项目根目录使用 Go 1.27.4 和 GNU Make。竞态检查需要 C 编译器，HTTP 烟测需要 curl。
 
 ```bash
 GOTOOLCHAIN=local go version
@@ -16,7 +16,9 @@ GOTOOLCHAIN=local make check
 ./bin/agentflow-api
 ```
 
-`make check` 运行格式检查、vet、测试、竞态检查和构建烟测。`make fmt` 写入 Go 格式。`make smoke` 单独构建并在 5 秒内验证入口正常退出。开发流程见 [AGENTS.md](AGENTS.md)。
+`make check` 运行格式检查、vet、测试、竞态检查和构建烟测。`make fmt` 写入 Go 格式。`make smoke` 使用临时回环端口验证两个探针，并发送 SIGTERM 检查退出。开发流程见 [AGENTS.md](AGENTS.md)。
+
+服务默认监听 `127.0.0.1:8080`，可用 `AF_HTTP_ADDR` 指定回环地址和端口。端口为 0 时使用启动日志中的实际地址。配置由进程环境读取。在另一终端访问 `http://127.0.0.1:8080/healthz` 或 `http://127.0.0.1:8080/readyz`，按 Ctrl+C 停止服务。
 
 ## 入口
 - docs/PRD.md：范围与验收目标

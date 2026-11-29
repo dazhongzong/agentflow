@@ -8,10 +8,10 @@ API_BINARY := bin/agentflow-api
 .PHONY: fmt fmt-check vet test test-race build smoke check
 
 fmt:
-	"$(GOFMT)" -w ./cmd
+	"$(GOFMT)" -w .
 
 fmt-check:
-	@unformatted=$$("$(GOFMT)" -l ./cmd) && \
+	@unformatted=$$("$(GOFMT)" -l .) && \
 		if [ -n "$$unformatted" ]; then printf '%s\n' "$$unformatted"; exit 1; fi
 
 vet:
@@ -27,6 +27,6 @@ build:
 	go build -o "$(API_BINARY)" ./cmd/api
 
 smoke: build
-	timeout --kill-after=1s 5s "./$(API_BINARY)"
+	timeout --kill-after=2s 20s bash scripts/smoke.sh "./$(API_BINARY)"
 
 check: fmt-check vet test test-race smoke
