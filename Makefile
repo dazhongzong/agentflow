@@ -4,8 +4,9 @@ export GOTOOLCHAIN := local
 
 GOFMT := $(shell go env GOROOT)/bin/gofmt
 API_BINARY := bin/agentflow-api
+MIGRATE_BINARY := bin/agentflow-migrate
 
-.PHONY: fmt fmt-check vet test test-race build smoke check
+.PHONY: fmt fmt-check vet test test-race build build-migrate migrate-up smoke test-db check
 
 fmt:
 	"$(GOFMT)" -w .
@@ -26,7 +27,16 @@ test-race:
 build:
 	go build -o "$(API_BINARY)" ./cmd/api
 
-smoke: build
-	timeout --kill-after=2s 20s bash scripts/smoke.sh "./$(API_BINARY)"
+build-migrate:
+	go build -o "$(MIGRATE_BINARY)" ./cmd/migrate
 
-check: fmt-check vet test test-race smoke
+migrate-up: build-migrate
+	"./$(MIGRATE_BINARY)" up
+
+smoke: build
+	timeout --kill-after=25s 150s bash scripts/smoke.sh smoke "./$(API_BINARY)"
+
+test-db: build build-migrate
+	timeout --kill-after=25s 180s bash scripts/smoke.sh integration "./$(API_BINARY)" "./$(MIGRATE_BINARY)"
+
+check: fmt-check vet test test-race test-db

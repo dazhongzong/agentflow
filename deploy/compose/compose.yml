@@ -1,0 +1,19 @@
+services:
+  postgres:
+    image: postgres:17.12-bookworm
+    environment:
+      POSTGRES_USER: agentflow
+      POSTGRES_DB: agentflow
+      POSTGRES_PASSWORD: ${AF_POSTGRES_PASSWORD:?set AF_POSTGRES_PASSWORD}
+    ports:
+      - "127.0.0.1:${AF_POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "agentflow", "-d", "agentflow"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+volumes:
+  postgres_data:
