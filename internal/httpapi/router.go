@@ -13,7 +13,11 @@ import (
 
 type requestIDKey struct{}
 
-func NewRouter(logger *slog.Logger, ready *atomic.Bool) *gin.Engine {
+type Pinger interface {
+	PingContext(context.Context) error
+}
+
+func NewRouter(logger *slog.Logger, ready *atomic.Bool, probeTimeout time.Duration, database Pinger) *gin.Engine {
 	router := gin.New()
 	router.Use(requestID, accessLog(logger), gin.CustomRecoveryWithWriter(nil, func(c *gin.Context, _ any) {
 		c.AbortWithStatus(http.StatusInternalServerError)
@@ -23,6 +27,12 @@ func NewRouter(logger *slog.Logger, ready *atomic.Bool) *gin.Engine {
 	})
 	router.GET("/readyz", func(c *gin.Context) {
 		if !ready.Load() {
+			c.Status(http.StatusServiceUnavailable)
+			return
+		}
+		ctx, cancel := context.WithTimeout(c.Request.Context(), probeTimeout)
+		defer cancel()
+		if err := database.PingContext(ctx); err != nil || !ready.Load() {
 			c.Status(http.StatusServiceUnavailable)
 			return
 		}

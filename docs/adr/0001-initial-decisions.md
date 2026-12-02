@@ -20,4 +20,4 @@
 | `github.com/golang-migrate/migrate/v4` | `v4.20.1` | [`1.25.11`](https://raw.githubusercontent.com/golang-migrate/migrate/v4.20.1/go.mod) |
 | `github.com/redis/go-redis/v9` | `v9.24.0` | [`1.26.0`](https://raw.githubusercontent.com/redis/go-redis/v9.24.0/go.mod) |
 
-Go `1.27.4` 满足上述模块的声明要求。AF-01A 批准引入 Gin v1.12.0。其余候选组件留待对应任务审批和验证。ADR 在负责人批准后标记为 Accepted。
+Go `1.27.4` 满足上述模块的声明要求。AF-01A 已批准 Gin v1.12.0。AF-01B 已批准 PostgreSQL 17、GORM v1.31.2、PostgreSQL Driver v1.6.2 和 golang-migrate v4.20.1。本地使用 `postgres:17.12-bookworm`，实测服务端 17.12。API 和 GORM 复用 pgx v5.10.0 stdlib 创建的单一 database/sql 连接池，迁移由独立命令执行。Redis 等其余候选决策按后续任务审批。ADR 整体仍为 Proposed。

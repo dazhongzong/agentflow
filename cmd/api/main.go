@@ -15,6 +15,7 @@ import (
 
 	"github.com/dazhongzong/agentflow/internal/config"
 	"github.com/dazhongzong/agentflow/internal/httpapi"
+	"github.com/dazhongzong/agentflow/internal/platform/db"
 	"github.com/gin-gonic/gin"
 )
 
@@ -27,7 +28,7 @@ func main() {
 	}
 }
 
-func run(logger *slog.Logger) error {
+func run(logger *slog.Logger) (err error) {
 	cfg, err := config.Load()
 	if err != nil {
 		return err
@@ -36,6 +37,12 @@ func run(logger *slog.Logger) error {
 	signals, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	database, err := db.Open(signals, cfg.Database)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, db.Close(database.SQL)) }()
+
 	listener, err := net.Listen("tcp", cfg.HTTPAddr)
 	if err != nil {
 		return fmt.Errorf("listen on %s: %w", cfg.HTTPAddr, err)
@@ -43,7 +50,7 @@ func run(logger *slog.Logger) error {
 
 	var ready atomic.Bool
 	server := &http.Server{
-		Handler:           httpapi.NewRouter(logger, &ready),
+		Handler:           httpapi.NewRouter(logger, &ready, cfg.Database.PingTimeout, database.SQL),
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}

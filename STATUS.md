@@ -1,12 +1,15 @@
 # Project status
-Current: AF-01A / ACCEPTED
-Approved decisions: none (ADR-0001 proposed)
-Last accepted task: AF-01A
+Current: AF-01B / ACCEPTED
+Approved decisions: AF-01B database infrastructure (ADR-0001 proposed)
+Last accepted task: AF-01B
 AF-00 implementation evidence: docs/testing/AF-00.md (local Go 1.27.4 checks passed; GitHub Actions PASSED).
 
 - 文档精简：COMPLETED
 - 首次 Commit / Push：COMPLETED
 - GitHub Actions：PASSED（AF-00）
-- AF-01A：ACCEPTED，架构师审查通过，等待负责人合并 [PR #1](https://github.com/dazhongzong/agentflow/pull/1)。
+- AF-01A：ACCEPTED，架构师审查通过，已合并 [PR #1](https://github.com/dazhongzong/agentflow/pull/1)。
 - AF-01A 实现提交 fe0682b 的 [GitHub CI](https://github.com/dazhongzong/agentflow/actions/runs/46260608664)：PASSED。
+- AF-01B：PostgreSQL postgres:17.12-bookworm 实测 17.12。本地 make check、竞态检查、回退与版本查询、数据库恢复和 SIGTERM 验证已通过。负责人已批准最终验收。
+- AF-01B [PR #2](https://github.com/dazhongzong/agentflow/pull/2) 的已审查提交 5ddab34dcfb1464f1ea11bc5e391ffbf233682b4，[GitHub CI](https://github.com/dazhongzong/agentflow/actions/runs/46928693486/job/143630823038)：PASSED。
 - AF-01 整体：未验收。
+- AF-01C：尚未开始。

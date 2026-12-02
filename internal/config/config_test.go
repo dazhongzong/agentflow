@@ -3,6 +3,7 @@ package config
 import "testing"
 
 func TestLoad(t *testing.T) {
+	t.Setenv("AF_DATABASE_URL", "postgres://agentflow@127.0.0.1/agentflow")
 	for _, test := range []struct {
 		name, value, want string
 	}{
