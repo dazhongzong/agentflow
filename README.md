@@ -1,6 +1,8 @@
 # AgentFlow
 
-AgentFlow 是基于 Go 的模块化单体项目，面向 AI Agent 执行和 LLM 推理网关。Go module 路径为 `github.com/dazhongzong/agentflow`。
+AgentFlow 是基于 Go 的高并发 LLM 推理网关，集成面向内部开发者与运维人员的智能运维辅助组件。Go module 路径为 `github.com/dazhongzong/agentflow`。
+
+项目采用模块化单体。数据面提供租户鉴权、模型路由、HTTP/SSE 推理、限流和用量结算。控制面负责内部管理、可观测性和运维诊断。内部 Ops Agent 使用独立受限身份经网关调用模型，其故障不影响业务推理。
 
 ## 当前阶段
 
