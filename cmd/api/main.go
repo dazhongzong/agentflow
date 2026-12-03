@@ -16,16 +16,28 @@ import (
 	"github.com/dazhongzong/agentflow/internal/config"
 	"github.com/dazhongzong/agentflow/internal/httpapi"
 	"github.com/dazhongzong/agentflow/internal/platform/db"
+	"github.com/dazhongzong/agentflow/internal/platform/redis"
 	"github.com/gin-gonic/gin"
+	goredis "github.com/redis/go-redis/v9"
 )
 
 func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	gin.SetMode(gin.ReleaseMode)
+	// Surface sanitized dependency errors through the application's logger.
+	goredis.SetLogger(redisDiagnostics{logger: logger})
 	if err := run(logger); err != nil {
 		logger.Error("http server failed", "error", err)
 		os.Exit(1)
 	}
+}
+
+type redisDiagnostics struct {
+	logger *slog.Logger
+}
+
+func (d redisDiagnostics) Printf(ctx context.Context, _ string, _ ...any) {
+	d.logger.DebugContext(ctx, "redis driver diagnostic")
 }
 
 func run(logger *slog.Logger) (err error) {
@@ -43,6 +55,12 @@ func run(logger *slog.Logger) (err error) {
 	}
 	defer func() { err = errors.Join(err, db.Close(database.SQL)) }()
 
+	redisClient, err := redis.Open(signals, cfg.Redis)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, redisClient.Close()) }()
+
 	listener, err := net.Listen("tcp", cfg.HTTPAddr)
 	if err != nil {
 		return fmt.Errorf("listen on %s: %w", cfg.HTTPAddr, err)
@@ -50,7 +68,10 @@ func run(logger *slog.Logger) (err error) {
 
 	var ready atomic.Bool
 	server := &http.Server{
-		Handler:           httpapi.NewRouter(logger, &ready, cfg.Database.PingTimeout, database.SQL),
+		Handler: httpapi.NewRouter(logger, &ready,
+			httpapi.Probe{Timeout: cfg.Database.PingTimeout, Pinger: database.SQL},
+			httpapi.Probe{Timeout: cfg.Redis.PingTimeout, Pinger: redisClient},
+		),
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}

@@ -4,33 +4,38 @@ AgentFlow 是基于 Go 的模块化单体项目，面向 AI Agent 执行和 LLM 
 
 ## 当前阶段
 
-AF-01B 为 HTTP 服务接入 PostgreSQL。有效的 AF_DATABASE_URL 是 API 启动前提。/healthz 只检查进程，/readyz 每次限时探测 PostgreSQL。
+AF-01C 接入单节点 Redis。API 启动需要可用的 PostgreSQL 与 Redis。/healthz 只检查进程，/readyz 依次限时探测两个依赖，故障恢复后自动恢复就绪。
 
 ## 本地启动
 
-使用 Go 1.27.4、GNU Make 和 Docker Compose。Compose 固定 PostgreSQL 镜像 `postgres:17.12-bookworm`，数据保存在命名卷中。端口默认绑定 `127.0.0.1:5432`，可用 `AF_POSTGRES_PORT` 修改宿主机端口。
+使用 Go 1.27.4、GNU Make 和 Docker Compose。Compose 固定 PostgreSQL 镜像 `postgres:17.12-bookworm` 和 Redis 镜像 `redis:8.2.11-bookworm`，各自使用命名卷和回环端口。
 
 ```bash
-# 输入本地密码，例如预先生成并保存的十六进制随机串。
+# 输入本地密码。PostgreSQL 示例 URL 需要 URL 安全的密码。
 read -rsp 'PostgreSQL password: ' AF_POSTGRES_PASSWORD
 printf '\n'
-export AF_POSTGRES_PASSWORD
+read -rsp 'Redis password: ' AF_REDIS_PASSWORD
+printf '\n'
+export AF_POSTGRES_PASSWORD AF_REDIS_PASSWORD
 docker compose -f deploy/compose/compose.yml up -d --wait --wait-timeout 40
-export AF_DATABASE_URL="postgres://agentflow:${AF_POSTGRES_PASSWORD}@127.0.0.1:5432/agentflow?sslmode=disable"
+export AF_DATABASE_URL="postgres://agentflow:${AF_POSTGRES_PASSWORD}@127.0.0.1:${AF_POSTGRES_PORT:-5432}/agentflow?sslmode=disable"
+export AF_REDIS_ADDR="127.0.0.1:${AF_REDIS_PORT:-6379}"
 make migrate-up
 make build
 ./bin/agentflow-api
 ```
 
-上例 DSN 适用于 URL 安全的密码。复用数据卷时使用初始化该卷的密码。应用从进程环境读取配置。`AF_HTTP_ADDR` 默认 `127.0.0.1:8080`，端口为 0 时从启动日志读取实际地址。用 `docker compose -f deploy/compose/compose.yml stop postgres` 停止数据库，数据卷会保留。
+用 `docker compose -f deploy/compose/compose.yml stop postgres redis` 停止依赖，数据卷会保留。复用 PostgreSQL 数据卷时使用初始化该卷的密码。Redis 密码经环境变量注入，用于本地开发。Redis 使用 AOF everysec，支持正常停止和重启后的数据恢复，异常断电可能丢失尚未落盘的数据。
 
-连接池默认最大 20、空闲最大 5、连接生命周期 30 分钟、最大空闲时间 5 分钟。启动连接验证限时 3 秒，就绪探测限时 1 秒。对应环境变量见 [.env.example](.env.example)。
+配置见 [.env.example](.env.example)。`AF_HTTP_ADDR` 默认 `127.0.0.1:8080`，端口为 0 时从启动日志读取实际地址。PostgreSQL 默认最大连接数 20、空闲最大 5，连接生命周期 30 分钟、最大空闲时间 5 分钟，启动连接超时 3 秒、就绪探测超时 1 秒。
 
-运行 `make migrate-up` 应用 `migrations/` 中的版本化 SQL。可用 `./bin/agentflow-migrate version` 查询状态，或用 `./bin/agentflow-migrate down` 执行当前版本的回退 SQL，单次只回退一个版本。空目录在无已应用版本时正常退出，只会初始化迁移版本元数据。遇到 dirty 状态时退出并保留现场，须先人工核对数据库和迁移 SQL。
+Redis 使用 DB 0、128 MB 内存上限和 noeviction。连接池默认基线 20、总连接上限 20、空闲上限 5。拨号、读、写、等待连接和 Ping 的默认超时依次为 2 秒、1 秒、1 秒、1 秒和 1 秒。
+
+运行 `make migrate-up` 应用 `migrations/` 中的版本化 SQL。可用 `./bin/agentflow-migrate version` 查询状态，或用 `./bin/agentflow-migrate down` 回退一个版本。迁移只依赖 PostgreSQL。空目录在无已应用版本时正常退出，只初始化迁移元数据。遇到 dirty 状态须先人工核对数据库和迁移 SQL。
 
 ## 本地检查
 
-`make test` 的单元测试无需 PostgreSQL。安装 C 编译器和 curl 后，用 `make check` 运行格式、vet、单元、竞态和隔离 PostgreSQL 验收。`make test-db` 单独验证连接池、SQL 迁移和故障恢复。`make smoke` 只运行真实数据库的 HTTP 烟测。这两条命令使用临时项目和卷，与开发数据库隔离。开发流程见 [AGENTS.md](AGENTS.md)。
+`make test` 的单元测试不需要运行依赖。安装 C 编译器和 curl 后，用 `make check` 执行格式、vet、单元、竞态与真实 PostgreSQL、Redis 集成测试。`make test-db` 运行集成测试及双依赖故障恢复，`make smoke` 仅运行 HTTP 烟测。两者均使用临时 Compose 项目和数据卷。开发流程见 [AGENTS.md](AGENTS.md)。
 
 ## 入口
 - docs/PRD.md：范围与验收目标

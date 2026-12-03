@@ -11,6 +11,7 @@ import (
 type Config struct {
 	HTTPAddr string
 	Database Database
+	Redis    Redis
 }
 
 func Load() (Config, error) {
@@ -37,8 +38,13 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	redis, err := LoadRedis()
+	if err != nil {
+		return Config{}, err
+	}
 	return Config{
 		HTTPAddr: net.JoinHostPort(ip.String(), strconv.FormatUint(number, 10)),
 		Database: database,
+		Redis:    redis,
 	}, nil
 }

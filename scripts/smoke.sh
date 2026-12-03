@@ -4,10 +4,16 @@ set -euo pipefail
 mode=$1
 binary=$2
 log=$(mktemp)
-project="agentflow-af01b-$$-${log##*.}"
+project="agentflow-af01c-$$-${log##*.}"
 project=${project,,}
 compose=(docker compose --env-file /dev/null -f deploy/compose/compose.yml -p "$project")
 pid=
+paused=
+
+log_contains_credential() {
+    { [[ -n "${AF_POSTGRES_PASSWORD:-}" ]] && grep -Fq -- "$AF_POSTGRES_PASSWORD" "$log"; } ||
+    { [[ -n "${AF_REDIS_PASSWORD:-}" ]] && grep -Fq -- "$AF_REDIS_PASSWORD" "$log"; }
+}
 
 cleanup() {
     local result=$?
@@ -16,15 +22,18 @@ cleanup() {
         wait "$pid" 2>/dev/null || true
     fi
     if (( result != 0 )); then
-        if [[ -n "${AF_POSTGRES_PASSWORD:-}" ]] && grep -Fq -- "$AF_POSTGRES_PASSWORD" "$log"; then
+        if log_contains_credential; then
             echo "HTTP smoke: application log suppressed because it contains a credential" >&2
         else
             cat "$log" >&2
         fi
     fi
-    # This project and its volume exist only for this invocation.
+    if [[ -n "$paused" ]]; then
+        timeout 10s "${compose[@]}" unpause "$paused" >/dev/null 2>&1 || true
+    fi
+    # This project and its volumes exist only for this invocation.
     if ! timeout 20s "${compose[@]}" down --volumes; then
-        echo "Could not clean up disposable PostgreSQL project $project" >&2
+        echo "Could not clean up disposable Compose project $project" >&2
         result=1
     fi
     rm -f -- "$log"
@@ -35,18 +44,29 @@ trap 'exit 1' INT TERM
 
 export AF_POSTGRES_PASSWORD
 AF_POSTGRES_PASSWORD=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
-export AF_POSTGRES_PORT=0
+export AF_REDIS_PASSWORD
+AF_REDIS_PASSWORD=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+export AF_POSTGRES_PORT=0 AF_REDIS_PORT=0
 export AF_DB_CONNECT_TIMEOUT=2s AF_DB_PING_TIMEOUT=500ms
+export AF_REDIS_DIAL_TIMEOUT=2s AF_REDIS_READ_TIMEOUT=3s AF_REDIS_WRITE_TIMEOUT=1s
+export AF_REDIS_POOL_TIMEOUT=1s AF_REDIS_PING_TIMEOUT=500ms
 unset AF_DB_MAX_OPEN_CONNS AF_DB_MAX_IDLE_CONNS AF_DB_CONN_MAX_LIFETIME AF_DB_CONN_MAX_IDLE_TIME
+unset AF_REDIS_POOL_SIZE AF_REDIS_MAX_ACTIVE_CONNS AF_REDIS_MAX_IDLE_CONNS
 
-"${compose[@]}" up -d --wait --wait-timeout 45
+start_dependencies() {
+    "${compose[@]}" up -d --wait --wait-timeout 45 "$@"
+}
+
+start_dependencies postgres redis
 pg_addr=$("${compose[@]}" port postgres 5432)
-if [[ ! "$pg_addr" =~ ^127\.0\.0\.1:[0-9]+$ ]]; then
-    echo "PostgreSQL must publish a loopback port" >&2
+redis_addr=$("${compose[@]}" port redis 6379)
+if [[ ! "$pg_addr" =~ ^127\.0\.0\.1:[0-9]+$ || ! "$redis_addr" =~ ^127\.0\.0\.1:[0-9]+$ ]]; then
+    echo "PostgreSQL and Redis must each publish a loopback port" >&2
     exit 1
 fi
-# Reuse the assigned port when Compose brings PostgreSQL back.
-export AF_POSTGRES_PORT="${pg_addr##*:}"
+# Reuse the dynamically assigned ports when Compose brings either service back.
+export AF_POSTGRES_PORT="${pg_addr##*:}" AF_REDIS_PORT="${redis_addr##*:}"
+export AF_REDIS_ADDR="$redis_addr"
 dsn="postgres://agentflow:$AF_POSTGRES_PASSWORD@$pg_addr"
 export AF_DATABASE_URL="$dsn/agentflow?sslmode=disable"
 
@@ -57,6 +77,9 @@ printf 'PostgreSQL server: %s\n' "$(psql -d agentflow -c 'SHOW server_version')"
 
 if [[ "$mode" == integration ]]; then
     go test -tags=integration -count=1 -timeout=30s -v ./internal/platform/db
+    AF_TEST_COMPOSE_PROJECT="$project" AF_TEST_COMPOSE_FILE="$(pwd)/deploy/compose/compose.yml" \
+        go test -tags=integration -count=1 -timeout=60s -v ./internal/platform/redis
+    "${compose[@]}" stop redis
 
     psql -d agentflow -c 'CREATE DATABASE af01b_migrations_good'
     psql -d agentflow -c 'CREATE DATABASE af01b_migrations_bad'
@@ -67,9 +90,9 @@ if [[ "$mode" == integration ]]; then
     migrate_good=("$3" -dir tests/integration/testdata/migrations/good)
     migrate_bad=("$3" -dir tests/integration/testdata/migrations/bad)
 
-    test "$(AF_DATABASE_URL="$good_url" "$3" up)" = 'no SQL migrations'
+    test "$(env -u AF_REDIS_PASSWORD -u AF_REDIS_ADDR AF_DATABASE_URL="$good_url" "$3" up)" = 'no SQL migrations'
     test "$(AF_DATABASE_URL="$good_url" "$3" version)" = 'no migration version'
-    AF_DATABASE_URL="$good_url" "${migrate_good[@]}" up
+    env -u AF_REDIS_PASSWORD -u AF_REDIS_ADDR AF_DATABASE_URL="$good_url" "${migrate_good[@]}" up
     test "$(AF_DATABASE_URL="$good_url" "${migrate_good[@]}" up)" = 'no pending migrations'
     test "$(AF_DATABASE_URL="$good_url" "${migrate_good[@]}" version)" = 'migration version 1'
     test "$(psql -d af01b_migrations_good -c 'SELECT version, dirty FROM schema_migrations')" = '1|f'
@@ -97,7 +120,8 @@ if [[ "$mode" == integration ]]; then
     expect_dirty "$bad_down_url" down -1
     expect_dirty "$bad_down_url" version -1
     test "$(psql -d af01b_migrations_bad_down -c 'SELECT version, dirty FROM schema_migrations')" = '-1|t'
-    echo 'Migrations: empty directory, up, repeated up, down, version and dirty failures verified'
+    echo 'Migrations: empty, up, repeated up, down, version and dirty failures verified with Redis offline'
+    start_dependencies redis
 fi
 
 start_api() {
@@ -128,8 +152,8 @@ stop_api() {
         echo "HTTP smoke: unexpected exit status $status" >&2
         exit "$status"
     fi
-    if grep -Fq -- "$AF_POSTGRES_PASSWORD" "$log"; then
-        echo "HTTP smoke: database credential appeared in application logs" >&2
+    if log_contains_credential; then
+        echo "HTTP smoke: dependency credential appeared in application logs" >&2
         exit 1
     fi
 }
@@ -148,34 +172,76 @@ expect_status() {
     exit 1
 }
 
+expect_startup_failure() {
+    local reason=$1 startup=0 failed
+    failed=$(AF_HTTP_ADDR=127.0.0.1:0 timeout 6s "$binary" 2>&1) || startup=$?
+    if [[ "$startup" != 1 || "$failed" == *"http listening"* ||
+          "$failed" == *"$AF_POSTGRES_PASSWORD"* || "$failed" == *"$AF_REDIS_PASSWORD"* ||
+          "$failed" != *"$reason"* ]]; then
+        echo "HTTP smoke: expected bounded, redacted startup failure for $reason" >&2
+        exit 1
+    fi
+}
+
+expect_stalled_probe() {
+    local service=$1 result
+    paused=$service
+    "${compose[@]}" pause "$service"
+    expect_status healthz 200
+    # Shorter than Redis socket read timeout; proves the request deadline takes effect.
+    result=$(curl --silent --show-error --noproxy '*' --max-time 1.5 \
+        --output /dev/null --write-out '%{http_code} in %{time_total}s' "http://$addr/readyz")
+    if [[ "$result" != 503\ in\ * ]]; then
+        echo "HTTP smoke: stalled $service returned $result, expected bounded 503" >&2
+        exit 1
+    fi
+    printf 'HTTP smoke: stalled %s readyz=%s\n' "$service" "$result"
+    "${compose[@]}" unpause "$service"
+    paused=
+    expect_status readyz 200
+}
+
 start_api
 expect_status healthz 200
 expect_status readyz 200
 stop_api
 echo 'HTTP smoke: normal SIGTERM exit=0'
 
+AF_REDIS_PASSWORD="invalid-$AF_REDIS_PASSWORD" expect_startup_failure 'initialize Redis'
 start_api
-expect_status healthz 200
 expect_status readyz 200
+expect_stalled_probe postgres
+expect_stalled_probe redis
+
 "${compose[@]}" stop postgres
 expect_status healthz 200
 expect_status readyz 503
-
-startup=0
-failed=$(AF_HTTP_ADDR=127.0.0.1:0 timeout 5s "$binary" 2>&1) || startup=$?
-if [[ "$startup" != 1 || "$failed" == *"http listening"* || "$failed" == *"$AF_POSTGRES_PASSWORD"* ]] ||
-   [[ "$failed" != *"connect to PostgreSQL failed"* && "$failed" != *"Ping PostgreSQL"* ]]; then
-    echo "HTTP smoke: expected bounded, redacted startup failure with PostgreSQL stopped" >&2
-    exit 1
-fi
-
-"${compose[@]}" up -d --wait --wait-timeout 45
+expect_startup_failure 'PostgreSQL'
+start_dependencies postgres
 expect_status readyz 200
 if [[ "$mode" == integration ]]; then
     test "$(psql -d af01b_migrations_good -c 'SELECT version, dirty FROM schema_migrations')" = '1|f'
 fi
-"${compose[@]}" stop postgres
-expect_status readyz 503
+echo 'HTTP smoke: PostgreSQL loss and recovery verified'
 
+"${compose[@]}" stop redis
+expect_status healthz 200
+expect_status readyz 503
+expect_startup_failure 'initialize Redis'
+start_dependencies redis
+expect_status readyz 200
+echo 'HTTP smoke: Redis loss and recovery verified'
+
+"${compose[@]}" stop postgres redis
+expect_status healthz 200
+expect_status readyz 503
+start_dependencies redis
+expect_status readyz 503
+start_dependencies postgres
+expect_status readyz 200
+echo 'HTTP smoke: simultaneous outage and recovery verified'
+
+"${compose[@]}" stop redis
+expect_status readyz 503
 stop_api
-printf 'HTTP smoke: healthz=200, readyz=200 -> 503 -> 200 -> 503, SIGTERM exit=0 during outage (%s)\n' "$addr"
+echo 'HTTP smoke: SIGTERM exit=0 during dependency outage'
