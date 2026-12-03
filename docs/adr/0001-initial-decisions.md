@@ -1,10 +1,10 @@
 # ADR-0001 初始技术选择（Proposed）
 ## 负责人已确定的架构与选型
 
-- 模块化单体，初期禁止拆分微服务或引入服务间 RPC。API 单进程起步，AF-12 在同一仓库加入 worker。
+- 模块化单体，LLM Gateway 是唯一核心。逻辑上划分 Data Plane（对外推理）和 Control Plane（内部管理与运维），初期禁止拆分微服务或引入服务间 RPC。API 单进程起步，AF-12 在同一仓库加入内部运维 worker。
 - Gin 提供 HTTP API，核心逻辑优先使用 Go 标准库。GORM 访问 PostgreSQL，关键事务可用参数化 SQL。golang-migrate 执行版本化显式 SQL 迁移。Redis 使用 go-redis 和有界 Lua。
 - PostgreSQL 是业务数据的最终事实来源。Redis 负责缓存、限流和并发协调，AF-12 基于 PostgreSQL 事务 outbox 引入 Redis Streams 异步投递。
-- 采用自研有界单 Agent 循环。Agent 所有模型调用经过 LLM Gateway。工具须进入白名单并通过服务端租户权限检查，默认只读。写工具还须取得绑定租户、run、tool、规范化参数哈希与有效期的一次性人工审批。MCP 采用经验证的 SDK 和固定白名单服务。
+- Ops Agent 采用有界单 Agent 循环辅助网关诊断与配置建议，其故障不阻塞业务推理。所有模型调用经过 LLM Gateway，使用独立受限身份、预算与并发配额。鉴权、配额、路由、计费和写入由确定性 Go 代码处理。工具默认只读，须命中白名单并通过服务端权限校验。写操作须取得绑定操作者、租户、run、tool、规范化参数摘要和有效期的一次性人工审批，并记录审计。MCP 使用经验证的 SDK 与固定白名单服务。
 - Docker Compose 在 AF-01 引入，用于本地 PostgreSQL 和 Redis。AF-15 扩展 Compose 并首次引入 Kubernetes。
 - Mock Provider 先行。真实兼容 Provider 按 PRD 验证，实际调用须经负责人授权并设置费用上限，凭据由环境注入。MiniLLM 作为 AF-17 可选 Gateway Provider，独立于 Gateway MVP 的交付与验收，按已验证的服务能力接入。
 
