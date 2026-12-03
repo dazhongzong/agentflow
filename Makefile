@@ -34,9 +34,9 @@ migrate-up: build-migrate
 	"./$(MIGRATE_BINARY)" up
 
 smoke: build
-	timeout --kill-after=25s 150s bash scripts/smoke.sh smoke "./$(API_BINARY)"
+	timeout --kill-after=40s 180s bash scripts/smoke.sh smoke "./$(API_BINARY)"
 
 test-db: build build-migrate
-	timeout --kill-after=25s 180s bash scripts/smoke.sh integration "./$(API_BINARY)" "./$(MIGRATE_BINARY)"
+	timeout --kill-after=40s 240s bash scripts/smoke.sh integration "./$(API_BINARY)" "./$(MIGRATE_BINARY)"
 
 check: fmt-check vet test test-race test-db

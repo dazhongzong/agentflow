@@ -17,7 +17,12 @@ type Pinger interface {
 	PingContext(context.Context) error
 }
 
-func NewRouter(logger *slog.Logger, ready *atomic.Bool, probeTimeout time.Duration, database Pinger) *gin.Engine {
+type Probe struct {
+	Timeout time.Duration
+	Pinger  Pinger
+}
+
+func NewRouter(logger *slog.Logger, ready *atomic.Bool, probes ...Probe) *gin.Engine {
 	router := gin.New()
 	router.Use(requestID, accessLog(logger), gin.CustomRecoveryWithWriter(nil, func(c *gin.Context, _ any) {
 		c.AbortWithStatus(http.StatusInternalServerError)
@@ -30,9 +35,16 @@ func NewRouter(logger *slog.Logger, ready *atomic.Bool, probeTimeout time.Durati
 			c.Status(http.StatusServiceUnavailable)
 			return
 		}
-		ctx, cancel := context.WithTimeout(c.Request.Context(), probeTimeout)
-		defer cancel()
-		if err := database.PingContext(ctx); err != nil || !ready.Load() {
+		for _, probe := range probes {
+			ctx, cancel := context.WithTimeout(c.Request.Context(), probe.Timeout)
+			err := probe.Pinger.PingContext(ctx)
+			cancel()
+			if err != nil {
+				c.Status(http.StatusServiceUnavailable)
+				return
+			}
+		}
+		if !ready.Load() {
 			c.Status(http.StatusServiceUnavailable)
 			return
 		}

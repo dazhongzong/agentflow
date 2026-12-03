@@ -15,5 +15,26 @@ services:
       timeout: 3s
       retries: 15
 
+  redis:
+    image: redis:8.2.11-bookworm
+    environment:
+      AF_REDIS_PASSWORD: ${AF_REDIS_PASSWORD:?set AF_REDIS_PASSWORD}
+    command:
+      - /bin/sh
+      - -ec
+      - >-
+        exec docker-entrypoint.sh redis-server --requirepass "$$AF_REDIS_PASSWORD"
+        --appendonly yes --appendfsync everysec --maxmemory 128mb --maxmemory-policy noeviction
+    ports:
+      - "127.0.0.1:${AF_REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", 'REDISCLI_AUTH="$$AF_REDIS_PASSWORD" redis-cli --raw ping | grep -Fxq PONG']
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
 volumes:
   postgres_data:
+  redis_data:

@@ -20,4 +20,8 @@
 | `github.com/golang-migrate/migrate/v4` | `v4.20.1` | [`1.25.11`](https://raw.githubusercontent.com/golang-migrate/migrate/v4.20.1/go.mod) |
 | `github.com/redis/go-redis/v9` | `v9.24.0` | [`1.26.0`](https://raw.githubusercontent.com/redis/go-redis/v9.24.0/go.mod) |
 
-Go `1.27.4` 满足上述模块的声明要求。AF-01A 已批准 Gin v1.12.0。AF-01B 已批准 PostgreSQL 17、GORM v1.31.2、PostgreSQL Driver v1.6.2 和 golang-migrate v4.20.1。本地使用 `postgres:17.12-bookworm`，实测服务端 17.12。API 和 GORM 复用 pgx v5.10.0 stdlib 创建的单一 database/sql 连接池，迁移由独立命令执行。Redis 等其余候选决策按后续任务审批。ADR 整体仍为 Proposed。
+Go `1.27.4` 满足上述模块的声明要求。AF-01A 已批准 Gin v1.12.0。AF-01B 已批准 PostgreSQL 17、GORM v1.31.2、PostgreSQL Driver v1.6.2 和 golang-migrate v4.20.1。本地使用 `postgres:17.12-bookworm`，实测服务端 17.12。API 和 GORM 复用 pgx v5.10.0 stdlib 创建的单一 database/sql 连接池，迁移由独立命令执行。ADR 整体仍为 Proposed。
+
+AF-01C 已批准单节点 Redis 8.2，固定镜像 `redis:8.2.11-bookworm` 与 go-redis v9.24.0。Redis 本地使用 DB 0、密码认证、独立数据卷、AOF everysec、128 MB 和 noeviction。密码经环境变量注入供本地开发使用。AOF 验收覆盖正常停止和重启。
+
+go-redis 的 PoolSize 是常规池基线，MaxActiveConns 是连接总分配上限，MaxIdleConns 是保留的空闲连接上限。默认值为 20／20／5，空闲时间 5 分钟，连接生命周期 30 分钟。连接建立只尝试一次，禁用命令自动重试与独立 Pipeline 池。PostgreSQL 和 Redis 均为 API 必需依赖，由 API 组装并关闭。/healthz 独立，/readyz 顺序限时探测两个依赖。迁移独立于 Redis。

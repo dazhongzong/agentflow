@@ -25,7 +25,7 @@ func (ping pingFunc) PingContext(ctx context.Context) error {
 
 func TestProbes(t *testing.T) {
 	var ready atomic.Bool
-	router := NewRouter(slog.New(slog.NewJSONHandler(io.Discard, nil)), &ready, time.Second, pingFunc(func(context.Context) error { return nil }))
+	router := NewRouter(slog.New(slog.NewJSONHandler(io.Discard, nil)), &ready, Probe{Timeout: time.Second, Pinger: pingFunc(func(context.Context) error { return nil })})
 	for _, test := range []struct {
 		path  string
 		ready bool
@@ -48,7 +48,7 @@ func TestProbes(t *testing.T) {
 
 func TestRequestID(t *testing.T) {
 	var ready atomic.Bool
-	router := NewRouter(slog.New(slog.NewJSONHandler(io.Discard, nil)), &ready, time.Second, pingFunc(func(context.Context) error { return nil }))
+	router := NewRouter(slog.New(slog.NewJSONHandler(io.Discard, nil)), &ready)
 	var contextID string
 	router.GET("/inspect", func(c *gin.Context) {
 		contextID, _ = c.Request.Context().Value(requestIDKey{}).(string)
@@ -71,7 +71,7 @@ func TestRequestID(t *testing.T) {
 func TestRecoveryAndAccessLog(t *testing.T) {
 	var ready atomic.Bool
 	var output bytes.Buffer
-	router := NewRouter(slog.New(slog.NewJSONHandler(&output, nil)), &ready, time.Second, pingFunc(func(context.Context) error { return nil }))
+	router := NewRouter(slog.New(slog.NewJSONHandler(&output, nil)), &ready)
 	router.POST("/panic", func(*gin.Context) {
 		panic("private-panic-value")
 	})
@@ -102,23 +102,33 @@ func TestRecoveryAndAccessLog(t *testing.T) {
 	}
 }
 
-func TestDatabaseReadiness(t *testing.T) {
+func TestDependencyReadiness(t *testing.T) {
 	var ready atomic.Bool
 	ready.Store(true)
-	fail := true
-	probes := 0
-	router := NewRouter(slog.New(slog.NewJSONHandler(io.Discard, nil)), &ready, 5*time.Millisecond,
-		pingFunc(func(ctx context.Context) error {
-			probes++
-			if !fail {
-				return nil
-			}
-			<-ctx.Done()
-			if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
-				t.Errorf("database probe context: %v", ctx.Err())
-			}
-			return ctx.Err()
-		}))
+	databaseFailed, redisFailed := true, false
+	databaseCalls, redisCalls := 0, 0
+	database := pingFunc(func(ctx context.Context) error {
+		databaseCalls++
+		if !databaseFailed {
+			return nil
+		}
+		<-ctx.Done()
+		if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			t.Errorf("database probe context: %v", ctx.Err())
+		}
+		return ctx.Err()
+	})
+	redis := pingFunc(func(ctx context.Context) error {
+		redisCalls++
+		if !redisFailed {
+			return nil
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	router := NewRouter(slog.New(slog.NewJSONHandler(io.Discard, nil)), &ready,
+		Probe{Timeout: 5 * time.Millisecond, Pinger: database},
+		Probe{Timeout: 5 * time.Millisecond, Pinger: redis})
 	request := func(path string, want int) {
 		t.Helper()
 		rec := httptest.NewRecorder()
@@ -128,15 +138,20 @@ func TestDatabaseReadiness(t *testing.T) {
 		}
 	}
 	request("/healthz", http.StatusOK)
-	if probes != 0 {
-		t.Fatal("healthz must not call the database")
+	if databaseCalls != 0 || redisCalls != 0 {
+		t.Fatal("healthz must not probe dependencies")
 	}
 	request("/readyz", http.StatusServiceUnavailable)
-	fail = false
+	if redisCalls != 0 {
+		t.Fatal("readyz must short-circuit after a database probe failure")
+	}
+	databaseFailed, redisFailed = false, true
+	request("/readyz", http.StatusServiceUnavailable)
+	redisFailed = false
 	request("/readyz", http.StatusOK)
 	ready.Store(false)
 	request("/readyz", http.StatusServiceUnavailable)
-	if probes != 2 {
-		t.Fatalf("database probe called %d times, want 2", probes)
+	if databaseCalls != 3 || redisCalls != 2 {
+		t.Fatalf("unexpected probe counts: PostgreSQL=%d Redis=%d", databaseCalls, redisCalls)
 	}
 }
