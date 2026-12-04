@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/dazhongzong/agentflow/internal/auth"
 	"github.com/dazhongzong/agentflow/internal/config"
 	"github.com/dazhongzong/agentflow/internal/httpapi"
 	"github.com/dazhongzong/agentflow/internal/platform/db"
@@ -67,11 +68,13 @@ func run(logger *slog.Logger) (err error) {
 	}
 
 	var ready atomic.Bool
+	router := httpapi.NewRouter(logger, &ready,
+		httpapi.Probe{Timeout: cfg.Database.PingTimeout, Pinger: database.SQL},
+		httpapi.Probe{Timeout: cfg.Redis.PingTimeout, Pinger: redisClient},
+	)
+	httpapi.RegisterAuthRoutes(router, auth.NewService(auth.NewPostgresStore(database.GORM)))
 	server := &http.Server{
-		Handler: httpapi.NewRouter(logger, &ready,
-			httpapi.Probe{Timeout: cfg.Database.PingTimeout, Pinger: database.SQL},
-			httpapi.Probe{Timeout: cfg.Redis.PingTimeout, Pinger: redisClient},
-		),
+		Handler:           router,
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
