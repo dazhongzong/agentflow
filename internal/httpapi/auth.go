@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -64,6 +65,16 @@ func (api keyAPI) requireOperator(c *gin.Context) {
 	c.Header("Cache-Control", "no-store")
 	ctx, cancel := context.WithTimeout(c.Request.Context(), authTimeout)
 	defer cancel()
+	if c.Request.ContentLength != 0 {
+		// Keep the deadline through net/http's request-body cleanup, including
+		// responses that reject the request before consuming its body.
+		deadline, _ := ctx.Deadline()
+		if err := http.NewResponseController(c.Writer).SetReadDeadline(deadline); err != nil {
+			c.Header("Connection", "close")
+			writeError(c, http.StatusInternalServerError, "internal_error", "could not set request read deadline")
+			return
+		}
+	}
 	actor, err := api.service.AuthenticateOperator(ctx, bearer(c.Request), c.Query("tenant_id"))
 	if err != nil {
 		writeAuthError(c, err)
@@ -180,8 +191,16 @@ func decodeBody(c *gin.Context, dst any, optional bool) bool {
 	if optional && errors.Is(err, io.EOF) {
 		return true
 	}
-	if err == nil && errors.Is(decoder.Decode(new(any)), io.EOF) {
-		return true
+	if err == nil {
+		err = decoder.Decode(new(any))
+		if errors.Is(err, io.EOF) {
+			return true
+		}
+	}
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		c.Header("Connection", "close")
+		writeError(c, http.StatusRequestTimeout, "request_timeout", "request body read timed out")
+		return false
 	}
 	writeAuthError(c, auth.ErrInvalid)
 	return false

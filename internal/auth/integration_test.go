@@ -95,6 +95,10 @@ func requireError(t *testing.T, got, want error) {
 	}
 }
 
+type deadlineRecorder struct{ *httptest.ResponseRecorder }
+
+func (deadlineRecorder) SetReadDeadline(time.Time) error { return nil }
+
 func request(t *testing.T, router http.Handler, method, path, token, body string, want int) *httptest.ResponseRecorder {
 	t.Helper()
 	r := httptest.NewRequest(method, path, strings.NewReader(body))
@@ -102,7 +106,7 @@ func request(t *testing.T, router http.Handler, method, path, token, body string
 		r.Header.Set("Authorization", "Bearer "+token)
 	}
 	w := httptest.NewRecorder()
-	router.ServeHTTP(w, r)
+	router.ServeHTTP(deadlineRecorder{w}, r)
 	if w.Code != want {
 		t.Fatalf("%s response status=%d, want %d", method, w.Code, want)
 	}
