@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Smoke tests are non-interactive even when make runs in a terminal.
+exec </dev/null
+
 mode=$1
 binary=$2
 log=$(mktemp)
@@ -71,7 +74,8 @@ dsn="postgres://agentflow:$AF_POSTGRES_PASSWORD@$pg_addr"
 export AF_DATABASE_URL="$dsn/agentflow?sslmode=disable"
 
 psql() {
-    "${compose[@]}" exec -T postgres psql -X -v ON_ERROR_STOP=1 -U agentflow -At "$@"
+    "${compose[@]}" exec -T --interactive=false postgres psql \
+        -X -v ON_ERROR_STOP=1 -U agentflow -At "$@"
 }
 printf 'PostgreSQL server: %s\n' "$(psql -d agentflow -c 'SHOW server_version')"
 

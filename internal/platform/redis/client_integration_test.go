@@ -89,14 +89,21 @@ func TestRedisAuthenticationCommandsAndExpiry(t *testing.T) {
 	if ttl, err := client.Redis.PTTL(ctx, key).Result(); err != nil || ttl <= 0 || ttl > 500*time.Millisecond {
 		t.Fatalf("unexpected key TTL %v: %v", ttl, err)
 	}
-	deadline := time.Now().Add(3 * time.Second)
+	// Redis expiry uses wall time, which can step backward in WSL.
+	const expiryWait = 12 * time.Second
+	expiryCtx, cancel := context.WithTimeout(ctx, expiryWait)
+	defer cancel()
 	for {
-		err := client.Redis.Get(ctx, key).Err()
+		err := client.Redis.Get(expiryCtx, key).Err()
 		if errors.Is(err, goredis.Nil) {
 			break
 		}
-		if err != nil || time.Now().After(deadline) {
-			t.Fatalf("key did not expire: %v", err)
+		if expiryCtx.Err() != nil {
+			remaining, ttlErr := client.Redis.PTTL(ctx, key).Result()
+			t.Fatalf("key expiry not confirmed after %s: GET error=%v, PTTL=%s, PTTL error=%v", expiryWait, err, remaining, ttlErr)
+		}
+		if err != nil {
+			t.Fatalf("GET while waiting for expiration: %v", err)
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
