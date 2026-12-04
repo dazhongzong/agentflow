@@ -12,6 +12,7 @@ project=${project,,}
 compose=(docker compose --env-file /dev/null -f deploy/compose/compose.yml -p "$project")
 pid=
 paused=
+empty_migrations=
 
 log_contains_credential() {
     { [[ -n "${AF_POSTGRES_PASSWORD:-}" ]] && grep -Fq -- "$AF_POSTGRES_PASSWORD" "$log"; } ||
@@ -38,6 +39,9 @@ cleanup() {
     if ! timeout 20s "${compose[@]}" down --volumes; then
         echo "Could not clean up disposable Compose project $project" >&2
         result=1
+    fi
+    if [[ -n "$empty_migrations" ]]; then
+        rmdir -- "$empty_migrations" || result=1
     fi
     rm -f -- "$log"
     exit "$result"
@@ -81,9 +85,19 @@ printf 'PostgreSQL server: %s\n' "$(psql -d agentflow -c 'SHOW server_version')"
 
 if [[ "$mode" == integration ]]; then
     go test -tags=integration -count=1 -timeout=30s -v ./internal/platform/db
-    AF_TEST_COMPOSE_PROJECT="$project" AF_TEST_COMPOSE_FILE="$(pwd)/deploy/compose/compose.yml" \
-        go test -tags=integration -count=1 -timeout=60s -v ./internal/platform/redis
+    export AF_TEST_COMPOSE_PROJECT="$project" AF_TEST_COMPOSE_FILE="$(pwd)/deploy/compose/compose.yml"
+    go test -tags=integration -count=1 -timeout=60s -v ./internal/platform/redis
     "${compose[@]}" stop redis
+
+    "$3" up
+    test "$("$3" version)" = 'migration version 1'
+    "$3" down
+    test "$("$3" version)" = 'no migration version'
+    test "$(psql -d agentflow -c "SELECT bool_and(to_regclass(name) IS NULL)
+        FROM unnest(ARRAY['tenants', 'users', 'memberships', 'operator_credentials', 'api_keys', 'audit_events']) AS name")" = t
+    "$3" up
+    test "$("$3" up)" = 'no pending migrations'
+    go test -p 1 -tags=integration -count=1 -timeout=45s -v ./internal/auth ./cmd/admin
 
     psql -d agentflow -c 'CREATE DATABASE af01b_migrations_good'
     psql -d agentflow -c 'CREATE DATABASE af01b_migrations_bad'
@@ -94,7 +108,8 @@ if [[ "$mode" == integration ]]; then
     migrate_good=("$3" -dir tests/integration/testdata/migrations/good)
     migrate_bad=("$3" -dir tests/integration/testdata/migrations/bad)
 
-    test "$(env -u AF_REDIS_PASSWORD -u AF_REDIS_ADDR AF_DATABASE_URL="$good_url" "$3" up)" = 'no SQL migrations'
+    empty_migrations=$(mktemp -d)
+    test "$(env -u AF_REDIS_PASSWORD -u AF_REDIS_ADDR AF_DATABASE_URL="$good_url" "$3" -dir "$empty_migrations" up)" = 'no SQL migrations'
     test "$(AF_DATABASE_URL="$good_url" "$3" version)" = 'no migration version'
     env -u AF_REDIS_PASSWORD -u AF_REDIS_ADDR AF_DATABASE_URL="$good_url" "${migrate_good[@]}" up
     test "$(AF_DATABASE_URL="$good_url" "${migrate_good[@]}" up)" = 'no pending migrations'

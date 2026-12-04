@@ -1,10 +1,12 @@
 # Data & API contracts（草案，任务实施前冻结）
 ## PostgreSQL
-所有租户对象 tenant_id 非空；关联约束阻止跨租户引用；所有时间 UTC；编号使用 UUID 或统一 ID 策略，具体选择在首次业务迁移前确认。
+所有租户对象 tenant_id 非空；关联约束阻止跨租户引用；所有时间 UTC；AF-02 主键使用 UUIDv4。
 | 表 | 核心字段 / 约束 |
 |---|---|
 | tenants, users, memberships | tenant/user/role；membership 唯一 |
+| operator_credentials | user_id、摘要、创建及到期时间、撤销时间 |
 | api_keys | tenant_id, prefix, digest, scopes, status, expires_at；digest unique，轮换支持有限过渡期 |
+| audit_events | tenant_id、操作者或本地 CLI 来源、动作、目标 ID、请求 ID、时间 |
 | model_routes, provider_endpoints, price_versions | model, endpoint, weight, capability, price/input/output, currency, effective_at；provider secret ref 不存明文 |
 | requests | tenant_id, request_id, idempotency_key, status, route, timestamps；租户幂等键唯一（可空） |
 | usage_records | request_id unique, input/output tokens nullable, source, status, price_version_id, raw evidence metadata |
@@ -23,10 +25,20 @@
 
 `/api/v1/*` 通过受限入口提供给内部开发者和运维人员。服务端验证人员身份、角色与资源作用域，租户 API Key 不能访问此命名空间。身份和租户范围以服务端鉴权结果为准。
 
-- `/api/v1/keys` 创建、撤销和轮换密钥，`/api/v1/admin/routes` 管理模型路由。租户、密钥、模型与路由配置按管理权限访问，写入留审计。
+- `/api/v1/keys` 签发、列出元数据、撤销和轮换密钥，`/api/v1/admin/routes` 管理模型路由。租户、密钥、模型与路由配置按管理权限访问，写入留审计。
 - `/api/v1/usage` 和 `/api/v1/billing/ledger` 按权限查询用量与账本。指标、日志及审计同样按内部权限与资源范围查询。
 
 内部 API 也在响应头返回请求 ID。
+
+### AF-02 凭证契约（已冻结）
+
+- AF-02 显式 SQL 迁移使用 PostgreSQL UUIDv4 和 `timestamptz`。租户 slug 唯一，`memberships(tenant_id,user_id)` 为主键，角色仅 `admin`/`member`。人员凭证独立存于 `operator_credentials`，每个用户最多一个未撤销凭证。业务 Key 轮换前驱用同租户复合外键，每个前驱最多一个后继。
+- 两类 Bearer 凭证分别为 `af_key_`、`af_op_` 加 32 字节随机值的无填充 Base64URL 编码，各表仅存完整凭证的 32 字节 SHA-256 摘要及元数据。人员凭证默认 24 小时、最长 7 天；业务 Key 默认 30 天、最长 90 天。
+- 管理组保持回环监听，仅目标租户的 `admin` 可管理 Key。`tenant_id` 是经 membership 校验的查询参数。`POST /api/v1/keys` 接收 `scopes` 和可选 `ttl_seconds`，Scope 仅 `models:read`/`chat:completions`。`GET /api/v1/keys` 仅返回元数据，`limit` 默认 50、最多 100，`after` 为 UUID 游标。
+- `POST /api/v1/keys/{id}/rotate` 接收可选 `grace_seconds`，默认 300、范围 0–300；新 Key 继承原 Scope 和绝对到期时间。旧 Key 最晚到原到期时间，零过渡期直接撤销。前驱仍有效时禁止再次轮换。`POST /api/v1/keys/{id}/revoke` 幂等撤销指定 Key。提交后新鉴权观察到撤销，已获准的请求可继续。
+- 签发和轮换成功返回 HTTP 201、`metadata` 与一次性的 `key`，响应设 `Cache-Control: no-store`。响应丢失时从元数据定位并撤销对应 Key，再重新签发。撤销成功返回 204。写事务重新检查凭证与角色，按固定顺序加行锁并在锁后采样 PG 时间。变更及审计同事务提交，日志和审计均排除明文及摘要。
+- 推理组只收业务 Key，模型列表需 `models:read`、chat completions 需 `chat:completions`。AF-02 验证鉴权，成功后暂返回 501，AF-03 接入推理。凭证只读 PostgreSQL，Redis 缓存延后。
+- 无效或过期凭证 401，权限或 Scope 不足 403，目标不可见 404，轮换冲突 409，PostgreSQL 不可用 503。永久撤销独立于时钟，PG 回拨可能使尚未永久撤销的过期凭证再次有效，正式对外部署前须处理。
 
 ## MCP 治理接口方向（Gateway MVP 之后）
 
