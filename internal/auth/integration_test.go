@@ -21,6 +21,7 @@ import (
 	"github.com/dazhongzong/agentflow/internal/auth"
 	"github.com/dazhongzong/agentflow/internal/config"
 	"github.com/dazhongzong/agentflow/internal/httpapi"
+	"github.com/dazhongzong/agentflow/internal/model"
 	"github.com/dazhongzong/agentflow/internal/platform/db"
 	"github.com/gin-gonic/gin"
 )
@@ -122,6 +123,7 @@ func TestManagementHTTPAndCredentialIsolation(t *testing.T) {
 	gin.SetMode(gin.ReleaseMode)
 	router := httpapi.NewRouter(slog.New(slog.NewJSONHandler(&logs, nil)), &atomic.Bool{})
 	httpapi.RegisterAuthRoutes(router, f.svc)
+	httpapi.RegisterInferenceRoutes(router, f.svc, model.NewRegistry(map[string]model.Provider{model.MockID: model.Mock{}}))
 	keyPath := "/api/v1/keys"
 	tenant := "?tenant_id=" + a.TenantID
 
@@ -149,8 +151,14 @@ func TestManagementHTTPAndCredentialIsolation(t *testing.T) {
 	}
 	request(t, router, "GET", keyPath+tenant, issued.Secret, "", 401)
 	request(t, router, "GET", "/v1/models", a.Credential, "", 401)
-	request(t, router, "GET", "/v1/models", issued.Secret, "", 501)
+	request(t, router, "GET", "/v1/models", issued.Secret, "", 200)
 	request(t, router, "POST", "/v1/chat/completions", issued.Secret, "", 403)
+	chat, err := f.svc.Issue(f.ctx, actorA, []string{auth.ScopeChat}, auth.DefaultKeyTTL, "chat-scope")
+	if err != nil {
+		t.Fatal(err)
+	}
+	request(t, router, "GET", "/v1/models", chat.Secret, "", 403)
+	request(t, router, "POST", "/v1/chat/completions", chat.Secret, `{"model":"mock","messages":[{"role":"user","content":"hello"}]}`, 200)
 
 	route := keyPath + "/" + issued.Metadata.ID
 	next := request(t, router, "POST", route+"/rotate"+tenant, a.Credential, `{"grace_seconds":0}`, 201)

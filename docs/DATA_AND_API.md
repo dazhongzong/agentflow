@@ -23,6 +23,8 @@
 
 - 租户限流（RPM/TPM）或并发配额超限返回 `429`。所有候选实例不可用或均满载时返回 `503`。
 
+AF-03 提供本地模型 `mock`。非流式请求仅接收 `model`、`messages` 和可选 `stream:false`。消息仅支持 `system`、`user`、`assistant` 的非空文本，并至少包含一条用户消息。请求体上限 1 MiB，未知字段或不支持的请求返回 400。未知模型返回 404，上游错误返回 502，上游超时返回 504。Mock 返回固定文本。
+
 ## 内部管理与运维 API（Control Plane）
 
 `/api/v1/*` 通过受限入口提供给内部开发者和运维人员。服务端验证人员身份、角色与资源作用域，租户 API Key 不能访问此命名空间。身份和租户范围以服务端鉴权结果为准。
@@ -39,7 +41,7 @@
 - 管理组保持回环监听，仅目标租户的 `admin` 可管理 Key。`tenant_id` 是经 membership 校验的查询参数。`POST /api/v1/keys` 接收 `scopes` 和可选 `ttl_seconds`，Scope 仅 `models:read`/`chat:completions`。`GET /api/v1/keys` 仅返回元数据，`limit` 默认 50、最多 100，`after` 为 UUID 游标。
 - `POST /api/v1/keys/{id}/rotate` 接收可选 `grace_seconds`，默认 300、范围 0–300；新 Key 继承原 Scope 和绝对到期时间。旧 Key 最晚到原到期时间，零过渡期直接撤销。前驱仍有效时禁止再次轮换。`POST /api/v1/keys/{id}/revoke` 幂等撤销指定 Key。提交后新鉴权观察到撤销，已获准的请求可继续。
 - 签发和轮换成功返回 HTTP 201、`metadata` 与一次性的 `key`，响应设 `Cache-Control: no-store`。响应丢失时从元数据定位并撤销对应 Key，再重新签发。撤销成功返回 204。写事务重新检查凭证与角色，按固定顺序加行锁并在锁后采样 PG 时间。变更及审计同事务提交，日志和审计均排除明文及摘要。
-- 推理组只收业务 Key，模型列表需 `models:read`、chat completions 需 `chat:completions`。AF-02 验证鉴权，成功后暂返回 501，AF-03 接入推理。凭证只读 PostgreSQL，Redis 缓存延后。
+- 推理组只收业务 Key，模型列表需 `models:read`、chat completions 需 `chat:completions`。AF-03 提供 Mock 非流式推理。凭证只读 PostgreSQL，Redis 缓存延后。
 - 无效或过期凭证 401，权限或 Scope 不足 403，目标不可见 404，轮换冲突 409，PostgreSQL 不可用 503。永久撤销独立于时钟，PG 回拨可能使尚未永久撤销的过期凭证再次有效，正式对外部署前须处理。
 
 ## MCP 治理接口方向（Gateway MVP 之后）

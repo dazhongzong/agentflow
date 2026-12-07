@@ -16,6 +16,7 @@ import (
 	"github.com/dazhongzong/agentflow/internal/auth"
 	"github.com/dazhongzong/agentflow/internal/config"
 	"github.com/dazhongzong/agentflow/internal/httpapi"
+	"github.com/dazhongzong/agentflow/internal/model"
 	"github.com/dazhongzong/agentflow/internal/platform/db"
 	"github.com/dazhongzong/agentflow/internal/platform/redis"
 	"github.com/gin-gonic/gin"
@@ -72,7 +73,9 @@ func run(logger *slog.Logger) (err error) {
 		httpapi.Probe{Timeout: cfg.Database.PingTimeout, Pinger: database.SQL},
 		httpapi.Probe{Timeout: cfg.Redis.PingTimeout, Pinger: redisClient},
 	)
-	httpapi.RegisterAuthRoutes(router, auth.NewService(auth.NewPostgresStore(database.GORM)))
+	authService := auth.NewService(auth.NewPostgresStore(database.GORM))
+	httpapi.RegisterAuthRoutes(router, authService)
+	httpapi.RegisterInferenceRoutes(router, authService, model.NewRegistry(map[string]model.Provider{model.MockID: model.Mock{}}))
 	server := &http.Server{
 		Handler:           router,
 		ReadHeaderTimeout: 5 * time.Second,

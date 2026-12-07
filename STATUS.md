@@ -1,10 +1,11 @@
 # Project status
 
-Current: AF-02 / ACCEPTED
+Current: AF-03 / REVIEW
 Last accepted task: AF-02
 
 - AF-02 最终复审通过，P2-01、P2-02 已关闭。本地 `make check` 和 `git diff --check` 通过。[PR #7](https://github.com/dazhongzong/agentflow/pull/7) 已审查提交 `47e7972dcefb4aa9ac4ea717da62d92235aaf355` 的 [CI](https://github.com/dazhongzong/agentflow/actions/runs/47388826061) 通过。
-- AF-03 尚未启动，等待负责人批准。
+- AF-03 已获准实施，范围见 [AF-03 任务卡](docs/tasks/AF-03.md)。
+- AF-03 本地 make check 与 git diff --check 通过，待架构审查及 PR CI。
 
 ## 非阻塞遗留风险
 

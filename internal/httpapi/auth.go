@@ -28,13 +28,6 @@ func RegisterAuthRoutes(router *gin.Engine, service *auth.Service) {
 	admin.POST("/:id/rotate", api.rotate)
 	admin.POST("/:id/revoke", api.revoke)
 
-	inference := router.Group("/v1")
-	inference.GET("/models", RequireKey(service, auth.ScopeModelsRead), inferenceNotImplemented)
-	inference.POST("/chat/completions", RequireKey(service, auth.ScopeChat), inferenceNotImplemented)
-}
-
-func inferenceNotImplemented(c *gin.Context) {
-	writeError(c, http.StatusNotImplemented, "not_implemented", "inference is not implemented")
 }
 
 func RequireKey(service *auth.Service, scope string) gin.HandlerFunc {
@@ -184,7 +177,11 @@ func bearer(request *http.Request) string {
 }
 
 func decodeBody(c *gin.Context, dst any, optional bool) bool {
-	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 4096)
+	return decodeJSON(c, dst, optional, 4096)
+}
+
+func decodeJSON(c *gin.Context, dst any, optional bool, limit int64) bool {
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, limit)
 	decoder := json.NewDecoder(c.Request.Body)
 	decoder.DisallowUnknownFields()
 	err := decoder.Decode(dst)
