@@ -1,4 +1,4 @@
-# ADR-0001 初始技术选择（Proposed）
+# ADR-0001 初始技术选择（AF-00、AF-01 已验收）
 
 - 模块化单体，初期禁止拆分微服务或引入服务间 RPC，API 单进程起步。数据面与控制面边界见[架构](../ARCHITECTURE.md)。
 - Gin 提供 HTTP API，核心逻辑优先用 Go 标准库。GORM 访问 PostgreSQL，关键事务可用参数化 SQL。golang-migrate 执行显式版本化 SQL，Redis 使用 go-redis 和有界 Lua。
@@ -9,7 +9,7 @@
 
 本地和 CI 固定 Go `1.27.4`，已在 WSL2 实测 `go1.27.4 linux/amd64`，满足已选依赖要求。[Go 官方发布记录](https://go.dev/doc/devel/release)
 
-| 组件 | 候选版本 | 上游声明的最低 Go 版本 |
+| 组件 | 已验收版本 | 上游声明的最低 Go 版本 |
 |---|---|---|
 | `github.com/gin-gonic/gin` | `v1.12.0` | [`1.25.0`](https://raw.githubusercontent.com/gin-gonic/gin/v1.12.0/go.mod) |
 | `gorm.io/gorm` | `v1.31.2` | [`1.18`](https://raw.githubusercontent.com/go-gorm/gorm/v1.31.2/go.mod) |
@@ -17,8 +17,8 @@
 | `github.com/golang-migrate/migrate/v4` | `v4.20.1` | [`1.25.11`](https://raw.githubusercontent.com/golang-migrate/migrate/v4.20.1/go.mod) |
 | `github.com/redis/go-redis/v9` | `v9.24.0` | [`1.26.0`](https://raw.githubusercontent.com/redis/go-redis/v9.24.0/go.mod) |
 
-- AF-01A 已批准 Gin v1.12.0。AF-01B 已批准 PostgreSQL 17、GORM v1.31.2、PostgreSQL Driver v1.6.2 和 golang-migrate v4.20.1。镜像 `postgres:17.12-bookworm`，实测 17.12。API 与 GORM 复用 pgx v5.10.0 stdlib 创建的单一 database/sql 连接池，迁移由独立命令执行。
-- AF-01C 已批准单节点 Redis 8.2，使用 `redis:8.2.11-bookworm` 和 go-redis v9.24.0。DB 0、密码认证、128 MB、noeviction。PostgreSQL 与 Redis 各用独立命名卷和回环端口。Redis AOF everysec 已验证正常重启恢复，异常断电可能丢失尚未落盘数据，本地密码经环境变量注入。
+- AF-01A 已验收 Gin。AF-01B 已验收 PostgreSQL、GORM 与显式迁移。镜像 `postgres:17.12-bookworm`，实测 17.12。API 与 GORM 复用 pgx v5.10.0 stdlib 创建的单一 database/sql 连接池，迁移由独立命令执行。
+- AF-01C 已验收单节点 Redis 8.2，使用 `redis:8.2.11-bookworm` 和 go-redis v9.24.0。DB 0、密码认证、128 MB、noeviction。PostgreSQL 与 Redis 各用独立命名卷和回环端口。Redis AOF everysec 已验证正常重启恢复，异常断电可能丢失尚未落盘数据，本地密码经环境变量注入。
 
 ## 默认值与生命周期
 

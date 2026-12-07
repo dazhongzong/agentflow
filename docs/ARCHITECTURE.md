@@ -12,10 +12,16 @@
 - `internal/httpapi` 处理协议、中间件及错误映射。`internal/{auth,model,gateway,ratelimit,billing}` 分别负责鉴权、模型适配与注册、推理编排、限流和计量账本。
 - 业务接口放在消费方，模型适配器独立于 HTTP handler。服务负责业务，store 负责持久化，事务由用例拥有。避免全局单例、循环依赖和万能 repository。
 
+## 推理调度边界
+
+网关负责准入和实例级分发。Model Server（推理引擎）负责实例内部排队、Continuous Batching 与 GPU 调度。实时推理通过 HTTP/SSE 直连实例，不经过 MQ。等待必须有界，MVP 网关遇到满载立即拒绝。实例容量与租户配额分别见 [AF-05](tasks/AF-05.md) 和 [AF-06](tasks/AF-06.md)。
+
+网关有界等待队列、Redis Streams/Outbox 与 GPU 负载感知路由仅留待评估，不纳入 MVP。
+
 ## Gateway 调用链
 
 1. 校验请求体上限、租户 Key 和模型访问权限，生成 request_id；客户端可提供受租户约束的幂等键，重复请求返回记录/冲突（不自动重放 SSE）。
-2. 按路由配置、候选副本健康和熔断状态做负载均衡。故障转移只在未输出且可安全重试时有限执行。Redis 原子校验 RPM、TPM 预估预留及并发配额，PG 事务预留预算。拒绝则返回明确错误并释放已获得的预留。
+2. 按路由配置、候选副本健康和熔断状态做负载均衡。故障转移只在未输出且可安全重试时有限执行。按任务卡校验并预留租户配额与实例容量，PG 事务预留预算。拒绝则返回明确错误并释放已获得的预留。
 3. Provider Adapter 普通/流式调用，贯穿 context、上游连接池、首包及总时限；慢客户端有写超时/有界缓冲，禁止无限 goroutine。
 4. SSE 解析/转发：按事件边界处理，不按 TCP read 断言；支持 role/content/tool calls/usage/finish/[DONE] 子集。发送响应头前可返回 HTTP 错误，发送后用约定终止事件；流一旦输出不可透明重试。客户端断开取消上游，结算使用独立有界上下文。
 5. 使用上游权威 usage；缺失标记 unknown/pending，保留预留与估算证据，待对账，不声称精准。结算/释放有事务幂等及后台恢复，记录费率版本。Redis TPM 根据已知实际值修正，失败保守处理并记录。
