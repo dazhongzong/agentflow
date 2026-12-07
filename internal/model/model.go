@@ -5,49 +5,79 @@ import (
 	"slices"
 )
 
-// Provider implements non-streaming inference for a registered model.
-type Provider interface {
-	Complete(context.Context, []Message) (string, error)
-}
-
 type Message struct {
 	Role    string `json:"role"`
 	Content string `json:"content"`
 }
 
+type CompletionRequest struct {
+	Model    string
+	Messages []Message
+}
+
+type Usage struct {
+	PromptTokens     int `json:"prompt_tokens"`
+	CompletionTokens int `json:"completion_tokens"`
+	TotalTokens      int `json:"total_tokens"`
+}
+
+type CompletionResponse struct {
+	Content      string
+	FinishReason string
+	Usage        Usage
+}
+
+type Provider interface {
+	Complete(context.Context, CompletionRequest) (CompletionResponse, error)
+}
+
+type Binding struct {
+	Upstream string
+	Provider Provider
+}
+
 type Registry struct {
-	providers map[string]Provider
+	tenants map[string]map[string]Binding
 }
 
-func NewRegistry(providers map[string]Provider) *Registry {
-	copy := make(map[string]Provider, len(providers))
-	for id, provider := range providers {
-		copy[id] = provider
+func NewRegistry(models map[string]Binding, grants map[string][]string) *Registry {
+	tenants := make(map[string]map[string]Binding, len(grants))
+	for tenant, ids := range grants {
+		allowed := make(map[string]Binding, len(ids))
+		for _, id := range ids {
+			if binding, ok := models[id]; ok && binding.Provider != nil && binding.Upstream != "" {
+				allowed[id] = binding
+			}
+		}
+		tenants[tenant] = allowed
 	}
-	return &Registry{providers: copy}
+	return &Registry{tenants: tenants}
 }
 
-func (r *Registry) IDs() []string {
-	ids := make([]string, 0, len(r.providers))
-	for id := range r.providers {
+func (r *Registry) IDs(tenant string) []string {
+	allowed := r.tenants[tenant]
+	ids := make([]string, 0, len(allowed))
+	for id := range allowed {
 		ids = append(ids, id)
 	}
 	slices.Sort(ids)
 	return ids
 }
 
-func (r *Registry) Lookup(id string) (Provider, bool) {
-	provider, ok := r.providers[id]
-	return provider, ok
+func (r *Registry) Lookup(tenant, id string) (Binding, bool) {
+	binding, ok := r.tenants[tenant][id]
+	return binding, ok
 }
 
 const MockID = "mock"
 
 type Mock struct{}
 
-func (Mock) Complete(ctx context.Context, _ []Message) (string, error) {
+func (Mock) Complete(ctx context.Context, _ CompletionRequest) (CompletionResponse, error) {
 	if err := ctx.Err(); err != nil {
-		return "", err
+		return CompletionResponse{}, err
 	}
-	return "Mock response", nil
+	return CompletionResponse{Content: "Mock response", FinishReason: "stop", Usage: Usage{
+		PromptTokens: 1, CompletionTokens: 2, TotalTokens: 3,
+	}}, nil
 }

@@ -20,6 +20,7 @@ import (
 
 	"github.com/dazhongzong/agentflow/internal/auth"
 	"github.com/dazhongzong/agentflow/internal/config"
+	"github.com/dazhongzong/agentflow/internal/gateway"
 	"github.com/dazhongzong/agentflow/internal/httpapi"
 	"github.com/dazhongzong/agentflow/internal/model"
 	"github.com/dazhongzong/agentflow/internal/platform/db"
@@ -123,7 +124,7 @@ func TestManagementHTTPAndCredentialIsolation(t *testing.T) {
 	gin.SetMode(gin.ReleaseMode)
 	router := httpapi.NewRouter(slog.New(slog.NewJSONHandler(&logs, nil)), &atomic.Bool{})
 	httpapi.RegisterAuthRoutes(router, f.svc)
-	httpapi.RegisterInferenceRoutes(router, f.svc, model.NewRegistry(map[string]model.Provider{model.MockID: model.Mock{}}))
+	httpapi.RegisterInferenceRoutes(router, f.svc, gateway.NewService(model.NewRegistry(map[string]model.Binding{model.MockID: {Upstream: "mock-local", Provider: model.Mock{}}}, map[string][]string{a.TenantID: {model.MockID}}), 30*time.Second))
 	keyPath := "/api/v1/keys"
 	tenant := "?tenant_id=" + a.TenantID
 
@@ -152,6 +153,16 @@ func TestManagementHTTPAndCredentialIsolation(t *testing.T) {
 	request(t, router, "GET", keyPath+tenant, issued.Secret, "", 401)
 	request(t, router, "GET", "/v1/models", a.Credential, "", 401)
 	request(t, router, "GET", "/v1/models", issued.Secret, "", 200)
+	denied := request(t, router, "GET", "/v1/models", otherKey.Secret, "", 200)
+	if !strings.Contains(denied.Body.String(), `"data":[]`) {
+		t.Fatal("unauthorized tenant saw models")
+	}
+	foreignChat, err := f.svc.Issue(f.ctx, actorB, []string{auth.ScopeChat}, auth.DefaultKeyTTL, "foreign-chat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	request(t, router, "POST", "/v1/chat/completions", foreignChat.Secret, `{"model":"mock","messages":[{"role":"user","content":"hello"}]}`, 404)
+
 	request(t, router, "POST", "/v1/chat/completions", issued.Secret, "", 403)
 	chat, err := f.svc.Issue(f.ctx, actorA, []string{auth.ScopeChat}, auth.DefaultKeyTTL, "chat-scope")
 	if err != nil {

@@ -1,37 +1,42 @@
 package httpapi
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
+	"net"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/dazhongzong/agentflow/internal/gateway"
 	"github.com/dazhongzong/agentflow/internal/model"
 )
 
-type providerFunc func(context.Context, []model.Message) (string, error)
+type providerFunc func(context.Context, model.CompletionRequest) (model.CompletionResponse, error)
 
-func (f providerFunc) Complete(ctx context.Context, messages []model.Message) (string, error) {
+func (f providerFunc) Complete(ctx context.Context, messages model.CompletionRequest) (model.CompletionResponse, error) {
 	return f(ctx, messages)
 }
 
 func TestInferenceContract(t *testing.T) {
-	api := inferenceAPI{timeout: 150 * time.Millisecond, models: model.NewRegistry(map[string]model.Provider{
-		model.MockID: model.Mock{},
-		"error": providerFunc(func(context.Context, []model.Message) (string, error) {
-			return "", errors.New("private upstream details")
-		}),
-		"slow": providerFunc(func(ctx context.Context, _ []model.Message) (string, error) {
+	api := inferenceAPI{readTimeout: 10 * time.Second, service: gateway.NewService(model.NewRegistry(map[string]model.Binding{
+		model.MockID: {Upstream: "mock-local", Provider: model.Mock{}},
+		"error": {Upstream: "error-local", Provider: providerFunc(func(context.Context, model.CompletionRequest) (model.CompletionResponse, error) {
+			return model.CompletionResponse{}, errors.New("private upstream details")
+		})},
+		"slow": {Upstream: "slow-local", Provider: providerFunc(func(ctx context.Context, _ model.CompletionRequest) (model.CompletionResponse, error) {
 			<-ctx.Done()
-			return "", ctx.Err()
-		}),
-	})}
+			return model.CompletionResponse{}, ctx.Err()
+		})},
+	}, map[string][]string{"": {"mock", "error", "slow"}}), 150*time.Millisecond)}
 	router := NewRouter(slog.New(slog.NewTextHandler(io.Discard, nil)), &atomic.Bool{})
 	router.GET("/v1/models", api.list)
 	router.POST("/v1/chat/completions", api.boundBodyRead, api.complete)
@@ -68,6 +73,8 @@ func TestInferenceContract(t *testing.T) {
 		{"empty messages", `{"model":"mock","messages":[]}`, 400},
 		{"invalid role", strings.Replace(valid, "user", "tool", 1), 400},
 		{"trailing JSON", valid + "{}", 400},
+		{"exact body limit", valid + strings.Repeat(" ", inferenceBodyLimit-len(valid)), 200},
+		{"over body limit", valid + strings.Repeat(" ", inferenceBodyLimit-len(valid)+1), 413},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			res, err := server.Client().Post(server.URL+"/v1/chat/completions", "application/json", strings.NewReader(test.body))
@@ -105,5 +112,72 @@ func TestInferenceContract(t *testing.T) {
 				t.Fatalf("invalid or unsanitized error: %+v, err=%v", data, err)
 			}
 		})
+	}
+}
+
+func TestInferenceTCPDeadlineAndCancellation(t *testing.T) {
+	entered := make(chan string, 1)
+	canceled := make(chan error, 1)
+	provider := providerFunc(func(ctx context.Context, req model.CompletionRequest) (model.CompletionResponse, error) {
+		entered <- req.Model
+		<-ctx.Done()
+		canceled <- ctx.Err()
+		return model.CompletionResponse{}, ctx.Err()
+	})
+	api := inferenceAPI{readTimeout: 10 * time.Second, service: gateway.NewService(model.NewRegistry(
+		map[string]model.Binding{"mock": {Upstream: "upstream-mock", Provider: provider}},
+		map[string][]string{"": {"mock"}}), 30*time.Second)}
+	router := NewRouter(slog.New(slog.NewTextHandler(io.Discard, nil)), &atomic.Bool{})
+	router.POST("/v1/chat/completions", api.boundBodyRead, api.complete)
+	server := httptest.NewServer(router)
+	defer server.Close()
+	addr := strings.TrimPrefix(server.URL, "http://")
+	conn, err := net.DialTimeout("tcp", addr, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(14 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fmt.Fprintf(conn, "POST /v1/chat/completions HTTP/1.1\r\nHost: %s\r\nContent-Length: 20\r\n\r\n{", addr); err != nil {
+		t.Fatal(err)
+	}
+	res, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != 408 {
+		t.Fatalf("slow body status=%d", res.StatusCode)
+	}
+
+	active, err := net.DialTimeout("tcp", addr, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer active.Close()
+	body := `{"model":"mock","messages":[{"role":"user","content":"hello"}]}`
+	if _, err := fmt.Fprintf(active, "POST /v1/chat/completions HTTP/1.1\r\nHost: %s\r\nContent-Length: %d\r\n\r\n%s", addr, len(body), body); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case id := <-entered:
+		if id != "upstream-mock" {
+			t.Fatalf("mapped model=%q", id)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("provider not called")
+	}
+	if err := active.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-canceled:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("client disconnect did not cancel provider")
 	}
 }

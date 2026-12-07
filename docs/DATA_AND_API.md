@@ -23,7 +23,9 @@
 
 - 租户限流（RPM/TPM）或并发配额超限返回 `429`。所有候选实例不可用或均满载时返回 `503`。
 
-AF-03 提供本地模型 `mock`。非流式请求仅接收 `model`、`messages` 和可选 `stream:false`。消息仅支持 `system`、`user`、`assistant` 的非空文本，并至少包含一条用户消息。请求体上限 1 MiB，未知字段或不支持的请求返回 400。未知模型返回 404，上游错误返回 502，上游超时返回 504。Mock 返回固定文本。
+AF-03 的 Mock 逻辑模型为 `mock`，启动时从 `AF_MOCK_TENANTS` 读取可访问租户 UUID 列表，缺省无授权。模型列表与调用共用授权，未知或未授权模型均返回 404。上游模型名只在 Provider 请求中使用。
+
+非流式请求仅接收 `model`、`messages` 和可选 `stream:false`。消息仅支持 `system`、`user`、`assistant` 的非空文本，至少一条用户消息。未知字段或不支持的请求返回 400，请求体上限 1 MiB（超限 413），网络读取期限 10 秒（超时 408）。Provider 调用期限 30 秒（超时 504），客户端取消传递给 Provider。上游错误返回 502。Mock 响应返回固定文本、finish reason 和模拟 usage。
 
 ## 内部管理与运维 API（Control Plane）
 
