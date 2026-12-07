@@ -16,10 +16,7 @@ AgentFlow 以高并发 Go LLM 网关为核心。业务开发者通过统一 API 
 | AF-07 | 06 | Token 计量与账本 |
 | AF-08 | 07 | 网关 MVP 验收与基线 |
 
-- 支持租户与 API Key 签发、撤销、轮换，模型列表，以及 OpenAI chat completions 子集的普通和 SSE 请求。明确支持字段和错误语义，验证成功、失败、取消及租户隔离。接口见[数据与 API](DATA_AND_API.md)。
-- 通过 Provider Adapter 支持负载均衡、健康检查、熔断和故障转移，验证超时、背压、资源回收和流式错误处理。
-- 使用 Redis 做分布式 RPM/TPM 限流及并发控制。记录 Token 和费率快照，支持预算预留、幂等结算、对账及模拟账本。并发预算不得超发，缺少权威 usage 时保留证据并标记待对账。
-- 先验证可重复的 Mock 全链路。经负责人授权后接入并验证至少一个真实兼容 Provider，记录支持范围、usage 语义和费用上限。压测记录见[测试与验收](TESTING.md)。
+接口以[数据与 API](DATA_AND_API.md)为准，验收见对应任务卡。Mock 全链路优先。经负责人授权后接入并验证至少一个真实兼容 Provider，记录支持范围、usage 语义和费用上限。
 
 ## Gateway MVP 之后
 

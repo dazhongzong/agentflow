@@ -25,7 +25,7 @@ make build
 
 `make migrate-up` 应用 `migrations/` 中的 SQL。用 `./bin/agentflow-migrate version` 查询版本，`./bin/agentflow-migrate down` 回退一个版本。迁移仅依赖 PostgreSQL，空目录在无已应用版本时只初始化迁移元数据并正常退出。遇到 dirty 状态先核对数据库和 SQL。
 
-## 验证与文档
+## 本地验证与文档入口
 
 - `make test` 无需运行依赖。`make check` 需要 C 编译器和 curl，覆盖格式、vet、单元、竞态与 PostgreSQL/Redis 集成测试。`make test-db` 验证集成及双依赖故障恢复，`make smoke` 只运行 HTTP 烟测，两者使用临时 Compose 项目及数据卷。
-- [开发规范](AGENTS.md) · [路线图与需求](docs/ROADMAP.md) · [架构](docs/ARCHITECTURE.md) · [数据与 API](docs/DATA_AND_API.md) · [测试与验收](docs/TESTING.md) · [任务卡](docs/tasks/)。
+- [开发规范](AGENTS.md) · [定位与路线图](docs/ROADMAP.md) · [架构](docs/ARCHITECTURE.md) · [数据与 API](docs/DATA_AND_API.md) · [测试与验收](docs/TESTING.md) · [任务卡](docs/tasks/)。
