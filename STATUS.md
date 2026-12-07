@@ -1,10 +1,11 @@
 # Project status
 
-Current: AF-02 / ACCEPTED
-Last accepted task: AF-02
+Current: AF-03 / ACCEPTED
+Last accepted task: AF-03
 
-- AF-02 最终复审通过，P2-01、P2-02 已关闭。本地 `make check` 和 `git diff --check` 通过。[PR #7](https://github.com/dazhongzong/agentflow/pull/7) 已审查提交 `47e7972dcefb4aa9ac4ea717da62d92235aaf355` 的 [CI](https://github.com/dazhongzong/agentflow/actions/runs/47388826061) 通过。
-- AF-03 尚未启动，等待负责人批准。
+- AF-03 最终复审通过。[PR #9](https://github.com/dazhongzong/agentflow/pull/9) 的已审查提交 `7f43227cecf5b0d8fc7c9b52ce5ed86c634c62ed` 对应 [CI](https://github.com/dazhongzong/agentflow/actions/runs/47841404338) 通过。本地 `make check` 和 `git diff --check` 通过。
+- OpenAI Python SDK 1.109.1 实跑本地 Mock，验证模型列表、生成文本、finish reason、模拟 usage 和请求 ID。复现见 [AF-03 任务卡](docs/tasks/AF-03.md#sdk-复现)。
+- AF-04 尚未启动，等待负责人批准。
 
 ## 非阻塞遗留风险
 

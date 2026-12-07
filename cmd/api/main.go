@@ -9,13 +9,16 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/dazhongzong/agentflow/internal/auth"
 	"github.com/dazhongzong/agentflow/internal/config"
+	"github.com/dazhongzong/agentflow/internal/gateway"
 	"github.com/dazhongzong/agentflow/internal/httpapi"
+	"github.com/dazhongzong/agentflow/internal/model"
 	"github.com/dazhongzong/agentflow/internal/platform/db"
 	"github.com/dazhongzong/agentflow/internal/platform/redis"
 	"github.com/gin-gonic/gin"
@@ -47,6 +50,20 @@ func run(logger *slog.Logger) (err error) {
 		return err
 	}
 
+	grants := make(map[string][]string)
+	if value := strings.TrimSpace(os.Getenv("AF_MOCK_TENANTS")); value != "" {
+		for _, tenant := range strings.Split(value, ",") {
+			tenant = strings.ToLower(strings.TrimSpace(tenant))
+			if !auth.ValidID(tenant) {
+				return errors.New("AF_MOCK_TENANTS must contain comma-separated tenant UUIDs")
+			}
+			grants[tenant] = []string{model.MockID}
+		}
+	}
+	models := model.NewRegistry(map[string]model.Binding{
+		model.MockID: {Upstream: "mock-local", Provider: model.Mock{}},
+	}, grants)
+
 	signals, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -72,7 +89,9 @@ func run(logger *slog.Logger) (err error) {
 		httpapi.Probe{Timeout: cfg.Database.PingTimeout, Pinger: database.SQL},
 		httpapi.Probe{Timeout: cfg.Redis.PingTimeout, Pinger: redisClient},
 	)
-	httpapi.RegisterAuthRoutes(router, auth.NewService(auth.NewPostgresStore(database.GORM)))
+	authService := auth.NewService(auth.NewPostgresStore(database.GORM))
+	httpapi.RegisterAuthRoutes(router, authService)
+	httpapi.RegisterInferenceRoutes(router, authService, gateway.NewService(models, 30*time.Second))
 	server := &http.Server{
 		Handler:           router,
 		ReadHeaderTimeout: 5 * time.Second,
