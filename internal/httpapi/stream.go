@@ -6,7 +6,6 @@ import (
 	"errors"
 	"net/http"
 	"os"
-	"strings"
 	"time"
 
 	"github.com/dazhongzong/agentflow/internal/gateway"
@@ -34,7 +33,7 @@ func (api inferenceAPI) stream(c *gin.Context, call gateway.Call) {
 	defer cancelTotal()
 	ctx, cancel := context.WithCancelCause(total)
 	defer cancel(nil)
-	first := time.AfterFunc(api.streamLimits.first, func() { cancel(gateway.ErrTimeout) })
+	first := time.AfterFunc(api.streamLimits.first, func() { cancel(context.DeadlineExceeded) })
 	defer first.Stop()
 
 	stream, err := call.OpenStream(ctx)
@@ -47,14 +46,14 @@ func (api inferenceAPI) stream(c *gin.Context, call gateway.Call) {
 	}
 	created := time.Now().Unix()
 	id := "chatcmpl-" + authRequestID(request)
-	var end streamEnd
+	var end model.StreamEnd
 	for {
 		chunk, err := stream.Recv(ctx)
 		if err != nil {
 			api.streamFailure(c, ctx, err)
 			return
 		}
-		if !end.accept(chunk) {
+		if !end.Accept(chunk) {
 			api.streamFailure(c, ctx, gateway.ErrUpstream)
 			return
 		}
@@ -72,7 +71,7 @@ func (api inferenceAPI) stream(c *gin.Context, call gateway.Call) {
 		}
 		if !c.Writer.Written() {
 			if !first.Stop() {
-				cancel(gateway.ErrTimeout)
+				cancel(context.DeadlineExceeded)
 			}
 			if err := ctx.Err(); err != nil {
 				api.streamFailure(c, ctx, err)
@@ -93,36 +92,6 @@ func (api inferenceAPI) stream(c *gin.Context, call gateway.Call) {
 			return
 		}
 	}
-}
-
-// A successful single-choice stream finishes once before DONE. Usage, when
-// supplied, belongs to the finish event or a separate event before DONE.
-type streamEnd struct {
-	finished  bool
-	usageSeen bool
-}
-
-func (s *streamEnd) accept(chunk model.Chunk) bool {
-	if chunk.Done {
-		return s.finished && chunk.Role == "" && chunk.Content == "" && chunk.FinishReason == "" && chunk.Usage == nil
-	}
-	if s.finished && (chunk.Role != "" || chunk.Content != "" || chunk.FinishReason != "") {
-		return false
-	}
-	if chunk.FinishReason != "" {
-		switch strings.TrimSpace(chunk.FinishReason) {
-		case "", "tool_calls", "function_call":
-			return false
-		}
-		s.finished = true
-	}
-	if chunk.Usage != nil {
-		if !s.finished || s.usageSeen {
-			return false
-		}
-		s.usageSeen = true
-	}
-	return true
 }
 
 func streamFrame(id string, created int64, call gateway.Call, chunk model.Chunk) ([]byte, error) {
@@ -198,7 +167,10 @@ func (api inferenceAPI) streamFailure(c *gin.Context, ctx context.Context, err e
 		return
 	}
 	mapped := gateway.ErrUpstream
-	if errors.Is(context.Cause(ctx), gateway.ErrTimeout) || errors.Is(ctx.Err(), context.DeadlineExceeded) ||
+	if errors.Is(err, gateway.ErrUnavailable) {
+		mapped = gateway.ErrUnavailable
+	}
+	if errors.Is(context.Cause(ctx), context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) ||
 		errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) {
 		mapped = gateway.ErrTimeout
 	}

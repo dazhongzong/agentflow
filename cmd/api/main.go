@@ -21,6 +21,7 @@ import (
 	"github.com/dazhongzong/agentflow/internal/model"
 	"github.com/dazhongzong/agentflow/internal/platform/db"
 	"github.com/dazhongzong/agentflow/internal/platform/redis"
+	"github.com/dazhongzong/agentflow/internal/routing"
 	"github.com/gin-gonic/gin"
 	goredis "github.com/redis/go-redis/v9"
 )
@@ -60,8 +61,21 @@ func run(logger *slog.Logger) (err error) {
 			grants[tenant] = []string{model.MockID}
 		}
 	}
+	strategy := routing.Weighted
+	if value := os.Getenv("AF_MOCK_ROUTING"); value != "" {
+		strategy = routing.Strategy(value)
+	}
+	mock := model.Mock{}
+	probeMock := func(ctx context.Context) error { return ctx.Err() }
+	endpoints, err := routing.New([]routing.Endpoint{
+		{ID: "mock-a", Weight: 2, Provider: mock, Probe: probeMock},
+		{ID: "mock-b", Weight: 1, Provider: mock, Probe: probeMock},
+	}, strategy, logger)
+	if err != nil {
+		return fmt.Errorf("initialize Mock routing: %w", err)
+	}
 	models := model.NewRegistry(map[string]model.Binding{
-		model.MockID: {Upstream: "mock-local", Provider: model.Mock{}},
+		model.MockID: {Upstream: "mock-local", Provider: endpoints},
 	}, grants)
 
 	signals, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -97,6 +111,16 @@ func run(logger *slog.Logger) (err error) {
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
+	probeCtx, stopProbing := context.WithCancel(signals)
+	probesDone := make(chan struct{})
+	go func() {
+		defer close(probesDone)
+		endpoints.Probe(probeCtx)
+	}()
+	defer func() {
+		stopProbing()
+		<-probesDone
+	}()
 	ready.Store(true)
 	served := make(chan error, 1)
 	go func() {

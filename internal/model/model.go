@@ -2,6 +2,7 @@ package model
 
 import (
 	"context"
+	"errors"
 	"slices"
 )
 
@@ -26,6 +27,11 @@ type CompletionResponse struct {
 	FinishReason string
 	Usage        Usage
 }
+
+// ErrNotExecuted certifies the upstream did not execute the request.
+var ErrNotExecuted = errors.New("provider did not execute request")
+
+var ErrInvalidStream = errors.New("provider returned an invalid stream")
 
 type Provider interface {
 	Complete(context.Context, CompletionRequest) (CompletionResponse, error)

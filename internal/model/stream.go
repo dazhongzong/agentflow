@@ -182,3 +182,33 @@ func (Mock) OpenStream(ctx context.Context, _ CompletionRequest) (Stream, error)
 			"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":2,\"total_tokens\":3}}\n\n" +
 			"data: [DONE]\n\n"))), nil
 }
+
+// StreamEnd tracks whether a single-choice stream finishes before DONE. Usage, when
+// supplied, belongs to the finish event or a separate event before DONE.
+type StreamEnd struct {
+	finished  bool
+	usageSeen bool
+}
+
+func (s *StreamEnd) Accept(chunk Chunk) bool {
+	if chunk.Done {
+		return s.finished && chunk.Role == "" && chunk.Content == "" && chunk.FinishReason == "" && chunk.Usage == nil
+	}
+	if s.finished && (chunk.Role != "" || chunk.Content != "" || chunk.FinishReason != "") {
+		return false
+	}
+	if chunk.FinishReason != "" {
+		switch strings.TrimSpace(chunk.FinishReason) {
+		case "", "tool_calls", "function_call":
+			return false
+		}
+		s.finished = true
+	}
+	if chunk.Usage != nil {
+		if !s.finished || s.usageSeen {
+			return false
+		}
+		s.usageSeen = true
+	}
+	return true
+}

@@ -10,11 +10,13 @@ import (
 	"time"
 
 	"github.com/dazhongzong/agentflow/internal/model"
+	"github.com/dazhongzong/agentflow/internal/routing"
 )
 
 var (
 	ErrInvalid       = errors.New("invalid inference request")
 	ErrModelNotFound = errors.New("model not found")
+	ErrUnavailable   = routing.ErrUnavailable
 	ErrUpstream      = errors.New("provider request failed")
 	ErrTimeout       = errors.New("provider timed out")
 )
@@ -71,6 +73,8 @@ func (s *Service) Complete(ctx context.Context, prepared Call) (model.Completion
 		return model.CompletionResponse{}, ctx.Err()
 	case errors.Is(call.Err(), context.DeadlineExceeded), errors.Is(err, context.DeadlineExceeded):
 		return model.CompletionResponse{}, ErrTimeout
+	case errors.Is(err, ErrUnavailable):
+		return model.CompletionResponse{}, ErrUnavailable
 	case err != nil:
 		return model.CompletionResponse{}, ErrUpstream
 	default:
