@@ -30,54 +30,76 @@ func NewService(registry *model.Registry, timeout time.Duration) *Service {
 
 func (s *Service) Models(tenant string) []string { return s.registry.IDs(tenant) }
 
-func (s *Service) Complete(ctx context.Context, tenant string, body io.Reader) (string, model.CompletionResponse, error) {
-	req, err := parse(body)
+type Call struct {
+	Model        string
+	Stream       bool
+	IncludeUsage bool
+	request      model.CompletionRequest
+	provider     model.Provider
+}
+
+func (s *Service) Prepare(tenant string, body io.Reader) (Call, error) {
+	req, stream, usage, err := parse(body)
 	if err != nil {
-		return "", model.CompletionResponse{}, err
+		return Call{}, err
 	}
 	binding, ok := s.registry.Lookup(tenant, req.Model)
 	if !ok {
-		return "", model.CompletionResponse{}, ErrModelNotFound
+		return Call{}, ErrModelNotFound
 	}
 	logical := req.Model
 	req.Model = binding.Upstream
+	return Call{Model: logical, Stream: stream, IncludeUsage: usage, request: req, provider: binding.Provider}, nil
+}
+
+func (c Call) OpenStream(ctx context.Context) (model.Stream, error) {
+	if provider, ok := c.provider.(model.StreamingProvider); ok {
+		return provider.OpenStream(ctx, c.request)
+	}
+	return nil, ErrUpstream
+}
+
+func (s *Service) Complete(ctx context.Context, prepared Call) (model.CompletionResponse, error) {
 	call, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 	if err := ctx.Err(); err != nil {
-		return "", model.CompletionResponse{}, err
+		return model.CompletionResponse{}, err
 	}
-	response, err := binding.Provider.Complete(call, req)
+	response, err := prepared.provider.Complete(call, prepared.request)
 	switch {
 	case ctx.Err() != nil:
-		return "", model.CompletionResponse{}, ctx.Err()
+		return model.CompletionResponse{}, ctx.Err()
 	case errors.Is(call.Err(), context.DeadlineExceeded), errors.Is(err, context.DeadlineExceeded):
-		return "", model.CompletionResponse{}, ErrTimeout
+		return model.CompletionResponse{}, ErrTimeout
 	case err != nil:
-		return "", model.CompletionResponse{}, ErrUpstream
+		return model.CompletionResponse{}, ErrUpstream
 	default:
-		return logical, response, nil
+		return response, nil
 	}
 }
 
-func parse(body io.Reader) (model.CompletionRequest, error) {
+func parse(body io.Reader) (model.CompletionRequest, bool, bool, error) {
 	var wire struct {
-		Model    string          `json:"model"`
-		Messages []model.Message `json:"messages"`
-		Stream   bool            `json:"stream"`
+		Model         string          `json:"model"`
+		Messages      []model.Message `json:"messages"`
+		Stream        bool            `json:"stream"`
+		StreamOptions *struct {
+			IncludeUsage bool `json:"include_usage"`
+		} `json:"stream_options"`
 	}
 	decoder := json.NewDecoder(body)
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&wire); err != nil {
-		return model.CompletionRequest{}, fmt.Errorf("%w: %w", ErrInvalid, err)
+		return model.CompletionRequest{}, false, false, fmt.Errorf("%w: %w", ErrInvalid, err)
 	}
 	if err := decoder.Decode(new(any)); !errors.Is(err, io.EOF) {
 		if err == nil {
-			return model.CompletionRequest{}, ErrInvalid
+			return model.CompletionRequest{}, false, false, ErrInvalid
 		}
-		return model.CompletionRequest{}, fmt.Errorf("%w: %w", ErrInvalid, err)
+		return model.CompletionRequest{}, false, false, fmt.Errorf("%w: %w", ErrInvalid, err)
 	}
-	if wire.Stream || strings.TrimSpace(wire.Model) == "" {
-		return model.CompletionRequest{}, ErrInvalid
+	if (!wire.Stream && wire.StreamOptions != nil) || strings.TrimSpace(wire.Model) == "" {
+		return model.CompletionRequest{}, false, false, ErrInvalid
 	}
 	hasUser := false
 	for _, msg := range wire.Messages {
@@ -86,14 +108,14 @@ func parse(body io.Reader) (model.CompletionRequest, error) {
 			hasUser = true
 		case "system", "assistant":
 		default:
-			return model.CompletionRequest{}, ErrInvalid
+			return model.CompletionRequest{}, false, false, ErrInvalid
 		}
 		if strings.TrimSpace(msg.Content) == "" {
-			return model.CompletionRequest{}, ErrInvalid
+			return model.CompletionRequest{}, false, false, ErrInvalid
 		}
 	}
 	if !hasUser {
-		return model.CompletionRequest{}, ErrInvalid
+		return model.CompletionRequest{}, false, false, ErrInvalid
 	}
-	return model.CompletionRequest{Model: wire.Model, Messages: wire.Messages}, nil
+	return model.CompletionRequest{Model: wire.Model, Messages: wire.Messages}, wire.Stream, wire.StreamOptions != nil && wire.StreamOptions.IncludeUsage, nil
 }
