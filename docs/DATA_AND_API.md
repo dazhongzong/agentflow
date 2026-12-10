@@ -21,7 +21,7 @@
 - `POST /v1/chat/completions` 使用租户 API Key 及模型权限，支持普通 JSON 和 SSE，仅提供约定的 OpenAI 字段子集。
 - 错误使用 HTTP status 及 `{"error":{"message":"…","type":"…","code":"…"}}`，响应头返回请求 ID。错误不泄漏上游密钥或敏感配置。
 
-- 租户限流（RPM/TPM）或并发配额超限返回 `429`。所有候选实例不可用或均满载时返回 `503`。
+- 租户限流（RPM/TPM）或并发配额超限返回 `429`。所有候选实例不可用或均满载时立即返回 `503 model_unavailable`。AF-05 实例容量在进程内跨租户共享。
 
 AF-03 的 Mock 逻辑模型为 `mock`，启动时从 `AF_MOCK_TENANTS` 读取可访问租户 UUID 列表，缺省无授权。模型列表与调用共用授权，未知或未授权模型均返回 404。上游模型名只在 Provider 请求中使用。
 
@@ -29,7 +29,7 @@ AF-03 的 Mock 逻辑模型为 `mock`，启动时从 `AF_MOCK_TENANTS` 读取可
 
 AF-04 的 `stream:true` 返回 HTTP SSE。每个数据事件为 OpenAI `chat.completion.chunk`，包含 role、content 或 finish reason。成功流先输出唯一的 finish reason，再输出 `data: [DONE]`。启用 `include_usage` 时，仅转发 Provider 在 finish 事件中或随后、DONE 之前提供的 usage。Tool Calling 暂不支持。首事件期限 15 秒（含打开 Provider 流），流式总时限 120 秒，单事件写入及 Flush 共用 5 秒期限且不得超过总时限。解析上限为单行 64 KiB（不含换行符）及单事件 256 KiB。客户端断开会取消并关闭上游流。
 
-提交响应前，上游错误和超时分别返回 502 和 504。提交后，上游失败通过脱敏 SSE 错误事件报告，写入失败、客户端断开或达到总时限时终止流。未收到 `[DONE]` 视为异常，失败时不补发 `[DONE]`，禁止透明重试。
+提交响应前，上游错误和超时分别返回 502 和 504。提交后，上游失败通过脱敏 SSE 错误事件报告，写入失败、客户端断开或达到总时限时终止流。未收到 `[DONE]` 视为异常，失败时不补发 `[DONE]`。已开的流禁止透明重试。普通调用与打开流失败的有限故障转移规则见 [AF-05](tasks/AF-05.md)。
 
 ## 内部管理与运维 API（Control Plane）
 

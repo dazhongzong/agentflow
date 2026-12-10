@@ -89,6 +89,8 @@ func writeInferenceError(c *gin.Context, err error) {
 		writeError(c, http.StatusBadRequest, "invalid_request", "unsupported or invalid inference request")
 	case errors.Is(err, gateway.ErrModelNotFound):
 		writeError(c, http.StatusNotFound, "model_not_found", "model not found")
+	case errors.Is(err, gateway.ErrUnavailable):
+		writeError(c, http.StatusServiceUnavailable, "model_unavailable", "no model endpoint available")
 	case errors.Is(err, gateway.ErrTimeout), errors.Is(err, context.DeadlineExceeded):
 		writeError(c, http.StatusGatewayTimeout, "upstream_timeout", "provider timed out")
 	case errors.Is(err, context.Canceled):

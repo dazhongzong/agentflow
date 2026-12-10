@@ -1,0 +1,202 @@
+package routing
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"sync"
+	"time"
+
+	"github.com/dazhongzong/agentflow/internal/model"
+)
+
+type Strategy string
+
+const (
+	Weighted         Strategy = "weighted"
+	LeastInflight    Strategy = "least-inflight"
+	defaultCapacity           = 8
+	failureThreshold          = 3
+	cooldown                  = 10 * time.Second
+	probePeriod               = 5 * time.Second
+	probeTimeout              = time.Second
+)
+
+var ErrUnavailable = errors.New("no model endpoint available")
+
+type Endpoint struct {
+	ID       string
+	Weight   int
+	Capacity int // Zero selects the default.
+	Provider model.Provider
+	Probe    func(context.Context) error
+}
+
+type Pool struct {
+	endpoints []Endpoint
+	strategy  Strategy
+	logger    *slog.Logger
+
+	mu     sync.Mutex
+	states []endpointState
+}
+
+type endpointState struct {
+	inflight   int
+	weight     int64
+	unhealthy  bool
+	failures   int
+	openUntil  time.Time
+	trial      *lease
+	generation uint64
+}
+
+func New(endpoints []Endpoint, strategy Strategy, logger *slog.Logger) (*Pool, error) {
+	if len(endpoints) == 0 || (strategy != Weighted && strategy != LeastInflight) {
+		return nil, errors.New("invalid endpoint pool")
+	}
+	config := append([]Endpoint(nil), endpoints...)
+	ids := make(map[string]bool, len(config))
+	for i := range config {
+		e := &config[i]
+		if e.ID == "" || ids[e.ID] || e.Provider == nil || e.Probe == nil || e.Weight < 1 || e.Weight > 1000 || e.Capacity < 0 {
+			return nil, errors.New("invalid endpoint configuration")
+		}
+		ids[e.ID] = true
+		if e.Capacity == 0 {
+			e.Capacity = defaultCapacity
+		}
+	}
+	return &Pool{endpoints: config, strategy: strategy, logger: logger, states: make([]endpointState, len(config))}, nil
+}
+
+type outcome uint8
+
+const (
+	neutral outcome = iota
+	success
+	failure
+)
+
+type lease struct {
+	pool       *Pool
+	index      int
+	generation uint64
+	once       sync.Once
+}
+
+func (p *Pool) acquire(now time.Time, exclude int) *lease {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	best := -1
+	var total int64
+	for i := range p.states {
+		s := &p.states[i]
+		if i == exclude || s.unhealthy || s.inflight >= p.endpoints[i].Capacity || now.Before(s.openUntil) || s.trial != nil {
+			continue
+		}
+		if p.strategy == LeastInflight {
+			if best == -1 || s.inflight < p.states[best].inflight {
+				best = i
+			}
+			continue
+		}
+		weight := int64(p.endpoints[i].Weight)
+		total += weight
+		s.weight += weight
+		if best == -1 || s.weight > p.states[best].weight {
+			best = i
+		}
+	}
+	if best == -1 {
+		return nil
+	}
+	s := &p.states[best]
+	s.weight -= total
+	s.inflight++
+	l := &lease{pool: p, index: best, generation: s.generation}
+	if !s.openUntil.IsZero() {
+		s.trial = l
+	}
+	return l
+}
+
+func (l *lease) release(result outcome, now time.Time) {
+	l.once.Do(func() {
+		p := l.pool
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		s := &p.states[l.index]
+		s.inflight--
+		// The lease owns the trial slot even if a health transition made its result stale.
+		wasTrial := s.trial == l
+		if wasTrial {
+			s.trial = nil
+		}
+		if s.generation != l.generation {
+			return
+		}
+		switch result {
+		case success:
+			s.failures = 0
+			if wasTrial {
+				s.openUntil = time.Time{}
+				s.generation++
+			}
+		case failure:
+			s.failures++
+			if wasTrial || s.failures >= failureThreshold {
+				s.openUntil = now.Add(cooldown)
+				s.generation++
+				s.weight = 0
+			}
+		}
+	})
+}
+
+// Probe runs until ctx is canceled and joins all endpoint workers before returning.
+func (p *Pool) Probe(ctx context.Context) {
+	p.probe(ctx, probePeriod, probeTimeout)
+}
+
+func (p *Pool) probe(ctx context.Context, period, timeout time.Duration) {
+	var workers sync.WaitGroup
+	for i, e := range p.endpoints {
+		workers.Go(func() {
+			ticker := time.NewTicker(period)
+			defer ticker.Stop()
+			for ctx.Err() == nil {
+				p.mu.Lock()
+				generation := p.states[i].generation
+				p.mu.Unlock()
+
+				probe, cancel := context.WithTimeout(ctx, timeout)
+				err := e.Probe(probe)
+				healthy := err == nil && probe.Err() == nil
+				cancel()
+				if ctx.Err() != nil {
+					return
+				}
+				p.recordHealth(i, generation, healthy)
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+				}
+			}
+		})
+	}
+	workers.Wait()
+}
+
+func (p *Pool) recordHealth(i int, generation uint64, healthy bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	s := &p.states[i]
+	if generation == s.generation && s.unhealthy == healthy {
+		s.unhealthy = !healthy
+		s.generation++
+		s.weight = 0
+	}
+}

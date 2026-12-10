@@ -15,8 +15,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dazhongzong/agentflow/internal/auth"
 	"github.com/dazhongzong/agentflow/internal/gateway"
 	"github.com/dazhongzong/agentflow/internal/model"
+	"github.com/dazhongzong/agentflow/internal/routing"
+	"github.com/gin-gonic/gin"
 )
 
 const streamRequest = `{"model":"mock","messages":[{"role":"user","content":"hello"}],"stream":true,"stream_options":{"include_usage":true}}`
@@ -366,5 +369,97 @@ func TestSlowReaderBoundsUpstreamRecv(t *testing.T) {
 	awaitSignal(t, closed)
 	if calls := count.Load(); calls < 1 || calls > 32 {
 		t.Fatalf("unexpected Recv count with blocked client: %d", calls)
+	}
+}
+
+func TestRoutedStreamHoldsSharedCapacity(t *testing.T) {
+	release := make(chan struct{})
+	closed := make(chan struct{})
+	count := 0
+	provider := streamProvider{open: func(context.Context, model.CompletionRequest) (model.Stream, error) {
+		return &testStream{closed: closed, recv: func(ctx context.Context) (model.Chunk, error) {
+			count++
+			switch count {
+			case 1:
+				return model.Chunk{Content: "first"}, nil
+			case 2:
+				select {
+				case <-release:
+					return model.Chunk{FinishReason: "stop"}, nil
+				case <-ctx.Done():
+					return model.Chunk{}, ctx.Err()
+				}
+			default:
+				return model.Chunk{Done: true}, nil
+			}
+		}}, nil
+	}}
+	p, err := routing.New([]routing.Endpoint{{
+		ID: "mock-a", Weight: 1, Capacity: 1, Provider: provider,
+		Probe: func(context.Context) error { return nil },
+	}}, routing.Weighted, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	api := inferenceAPI{
+		service: gateway.NewService(model.NewRegistry(map[string]model.Binding{
+			"mock": {Upstream: "mock-local", Provider: p},
+		}, map[string][]string{"a": {"mock"}, "b": {"mock"}}), time.Second),
+		readTimeout: time.Second, streamLimits: streamLimits{first: time.Second, total: 5 * time.Second, write: time.Second},
+	}
+	router := NewRouter(logger, &atomic.Bool{})
+	router.POST("/v1/chat/completions", api.boundBodyRead, func(c *gin.Context) {
+		// Inject post-authentication principals without a database dependency.
+		principal := auth.KeyPrincipal{TenantID: c.GetHeader("X-Test-Tenant")}
+		c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(), keyPrincipalContextKey{}, principal))
+	}, api.complete)
+	server := httptest.NewServer(router)
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	post := func(ctx context.Context, tenant, body string) *http.Response {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, server.URL+"/v1/chat/completions", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("X-Test-Tenant", tenant)
+		res, err := server.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { res.Body.Close() })
+		return res
+	}
+	live := post(ctx, "a", streamRequest)
+	defer live.Body.Close()
+	reader := bufio.NewReader(live.Body)
+	if line, err := reader.ReadString('\n'); live.StatusCode != 200 || err != nil || !strings.Contains(line, "first") {
+		t.Fatalf("status=%d first event=%q err=%v", live.StatusCode, line, err)
+	}
+
+	quick, stop := context.WithTimeout(ctx, time.Second)
+	defer stop()
+	ordinary := strings.Split(streamRequest, ",\"stream\":")[0] + "}"
+	for _, body := range []string{ordinary, streamRequest} {
+		busy := post(quick, "b", body)
+		data, err := io.ReadAll(busy.Body)
+		if err != nil || busy.StatusCode != 503 || !strings.Contains(string(data), "model_unavailable") {
+			t.Fatalf("full pool: status=%d body=%q err=%v", busy.StatusCode, data, err)
+		}
+	}
+	if denied := post(quick, "ungranted", ordinary); denied.StatusCode != 404 {
+		t.Fatalf("ungranted tenant: status=%d", denied.StatusCode)
+	}
+
+	close(release)
+	body, err := io.ReadAll(reader)
+	if err != nil || !strings.Contains(string(body), "data: [DONE]") {
+		t.Fatalf("stream completion: %q, %v", body, err)
+	}
+	awaitSignal(t, closed)
+	if next := post(ctx, "b", ordinary); next.StatusCode != 200 {
+		t.Fatalf("lease was not returned: status=%d", next.StatusCode)
 	}
 }
