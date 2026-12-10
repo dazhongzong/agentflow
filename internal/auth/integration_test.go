@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -170,6 +171,25 @@ func TestManagementHTTPAndCredentialIsolation(t *testing.T) {
 	}
 	request(t, router, "GET", "/v1/models", chat.Secret, "", 403)
 	request(t, router, "POST", "/v1/chat/completions", chat.Secret, `{"model":"mock","messages":[{"role":"user","content":"hello"}]}`, 200)
+	streamRequest := `{"model":"mock","messages":[{"role":"user","content":"hello"}],"stream":true,"stream_options":{"include_usage":true}}`
+	request(t, router, "POST", "/v1/chat/completions", foreignChat.Secret, streamRequest, 404)
+	server := httptest.NewServer(router)
+	defer server.Close()
+	req, err := http.NewRequestWithContext(f.ctx, http.MethodPost, server.URL+"/v1/chat/completions", strings.NewReader(streamRequest))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+chat.Secret)
+	response, err := server.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	streamBody, readErr := io.ReadAll(response.Body)
+	response.Body.Close()
+	if readErr != nil || response.StatusCode != 200 || !bytes.Contains(streamBody, []byte(`"total_tokens":3`)) ||
+		!bytes.HasSuffix(streamBody, []byte("data: [DONE]\n\n")) {
+		t.Fatalf("authorized stream status=%d error=%v", response.StatusCode, readErr)
+	}
 
 	route := keyPath + "/" + issued.Metadata.ID
 	next := request(t, router, "POST", route+"/rotate"+tenant, a.Credential, `{"grace_seconds":0}`, 201)

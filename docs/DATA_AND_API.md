@@ -25,7 +25,11 @@
 
 AF-03 的 Mock 逻辑模型为 `mock`，启动时从 `AF_MOCK_TENANTS` 读取可访问租户 UUID 列表，缺省无授权。模型列表与调用共用授权，未知或未授权模型均返回 404。上游模型名只在 Provider 请求中使用。
 
-非流式请求仅接收 `model`、`messages` 和可选 `stream:false`。消息仅支持 `system`、`user`、`assistant` 的非空文本，至少一条用户消息。未知字段或不支持的请求返回 400，请求体上限 1 MiB（超限 413），网络读取期限 10 秒（超时 408）。Provider 调用期限 30 秒（超时 504），客户端取消传递给 Provider。上游错误返回 502。Mock 响应返回固定文本、finish reason 和模拟 usage。
+请求接收 `model`、`messages` 和可选 `stream`（默认 false）。仅流式请求接受 `stream_options.include_usage`。消息仅支持 `system`、`user`、`assistant` 的非空文本，至少一条用户消息。未知字段或不支持的请求返回 400，请求体上限 1 MiB（超限 413），网络读取期限 10 秒（超时 408）。非流式 Provider 调用期限 30 秒（超时 504），客户端取消传递给 Provider。上游错误返回 502。Mock 响应返回固定文本、finish reason 和模拟 usage。
+
+AF-04 的 `stream:true` 返回 HTTP SSE。每个数据事件为 OpenAI `chat.completion.chunk`，包含 role、content 或 finish reason。成功流先输出唯一的 finish reason，再输出 `data: [DONE]`。启用 `include_usage` 时，仅转发 Provider 在 finish 事件中或随后、DONE 之前提供的 usage。Tool Calling 暂不支持。首事件期限 15 秒（含打开 Provider 流），流式总时限 120 秒，单事件写入及 Flush 共用 5 秒期限且不得超过总时限。解析上限为单行 64 KiB（不含换行符）及单事件 256 KiB。客户端断开会取消并关闭上游流。
+
+提交响应前，上游错误和超时分别返回 502 和 504。提交后，上游失败通过脱敏 SSE 错误事件报告，写入失败、客户端断开或达到总时限时终止流。未收到 `[DONE]` 视为异常，失败时不补发 `[DONE]`，禁止透明重试。
 
 ## 内部管理与运维 API（Control Plane）
 

@@ -24,7 +24,10 @@ type Probe struct {
 
 func NewRouter(logger *slog.Logger, ready *atomic.Bool, probes ...Probe) *gin.Engine {
 	router := gin.New()
-	router.Use(requestID, accessLog(logger), gin.CustomRecoveryWithWriter(nil, func(c *gin.Context, _ any) {
+	router.Use(requestID, accessLog(logger), gin.CustomRecoveryWithWriter(nil, func(c *gin.Context, recovered any) {
+		if _, ok := recovered.(abortInferenceStream); ok {
+			panic(http.ErrAbortHandler)
+		}
 		c.AbortWithStatus(http.StatusInternalServerError)
 	}))
 	router.GET("/healthz", func(c *gin.Context) {

@@ -68,7 +68,7 @@ func TestInferenceContract(t *testing.T) {
 		{"deadline", strings.Replace(valid, "mock", "slow", 1), 504},
 		{"unsupported field", strings.Replace(valid, "{", `{"temperature":0,`, 1), 400},
 		{"unsupported message field", strings.Replace(valid, `"role":`, `"name":"other","role":`, 1), 400},
-		{"unsupported streaming", strings.Replace(valid, "{", `{"stream":true,`, 1), 400},
+		{"stream options on non-streaming request", strings.Replace(valid, "{", `{"stream_options":{"include_usage":true},`, 1), 400},
 		{"unsupported content", strings.Replace(valid, `"hello"`, "[]", 1), 400},
 		{"empty messages", `{"model":"mock","messages":[]}`, 400},
 		{"invalid role", strings.Replace(valid, "user", "tool", 1), 400},
