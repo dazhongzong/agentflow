@@ -8,6 +8,8 @@ import (
 	"errors"
 	"io"
 	"strings"
+	"sync"
+	"sync/atomic"
 )
 
 const (
@@ -19,6 +21,8 @@ type StreamingProvider interface {
 	OpenStream(context.Context, CompletionRequest) (Stream, error)
 }
 
+// Recv calls are sequential. Cancellation ends the stream. Close may run
+// concurrently with Recv and must unblock pending reads.
 type Stream interface {
 	Recv(context.Context) (Chunk, error)
 	Close() error
@@ -33,23 +37,55 @@ type Chunk struct {
 }
 
 type sseStream struct {
-	body   io.ReadCloser
-	reader *bufio.Reader
-	done   bool
+	body      io.ReadCloser
+	reader    *bufio.Reader
+	done      bool
+	closeOnce sync.Once
+	closed    atomic.Bool
+	closeErr  error
 }
 
-// NewSSEStream decodes OpenAI-style events. The body must unblock a pending
-// read when the provider's stream context is canceled (as HTTP bodies do).
+// NewSSEStream decodes OpenAI-style events. body.Close must be safe to call
+// concurrently with Read and must unblock a pending read.
 func NewSSEStream(body io.ReadCloser) Stream {
 	return &sseStream{body: body, reader: bufio.NewReaderSize(body, MaxSSELine+2)}
 }
 
-func (s *sseStream) Close() error { return s.body.Close() }
+func (s *sseStream) Close() error {
+	s.closeOnce.Do(func() {
+		s.closed.Store(true)
+		s.closeErr = s.body.Close()
+	})
+	return s.closeErr
+}
 
-func (s *sseStream) Recv(ctx context.Context) (Chunk, error) {
+func (s *sseStream) Recv(ctx context.Context) (chunk Chunk, err error) {
+	if err := ctx.Err(); err != nil {
+		_ = s.Close()
+		return Chunk{}, err
+	}
+	if s.closed.Load() {
+		return Chunk{}, io.ErrClosedPipe
+	}
 	if s.done {
 		return Chunk{}, io.EOF
 	}
+	cancelClosed := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		_ = s.Close()
+		close(cancelClosed)
+	})
+	defer func() {
+		if !stop() {
+			<-cancelClosed
+		}
+		if cause := ctx.Err(); cause != nil {
+			_ = s.Close()
+			chunk, err = Chunk{}, cause
+		} else if s.closed.Load() {
+			chunk, err = Chunk{}, io.ErrClosedPipe
+		}
+	}()
 	var payload bytes.Buffer
 	size := 0
 	hasData := false

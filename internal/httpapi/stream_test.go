@@ -138,6 +138,125 @@ func TestStreamFlushAndShutdownDrain(t *testing.T) {
 	}
 }
 
+func TestStreamShutdownTimeoutForcesClose(t *testing.T) {
+	waiting := make(chan struct{})
+	closed := make(chan struct{})
+	canceled := make(chan error, 1)
+	provider := streamProvider{open: func(context.Context, model.CompletionRequest) (model.Stream, error) {
+		first := true
+		return &testStream{closed: closed, recv: func(ctx context.Context) (model.Chunk, error) {
+			if first {
+				first = false
+				return model.Chunk{Content: "first"}, nil
+			}
+			close(waiting)
+			<-ctx.Done()
+			canceled <- ctx.Err()
+			return model.Chunk{}, ctx.Err()
+		}}, nil
+	}}
+	s := streamServer(provider, streamLimits{first: time.Second, total: 10 * time.Second, write: time.Second})
+	s.Start()
+	defer s.Close()
+	defer s.Config.Close()
+	clientCtx, cancelClient := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelClient()
+	response := postStream(t, s, clientCtx)
+	defer response.Body.Close()
+	awaitSignal(t, waiting)
+
+	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancelShutdown()
+	if err := s.Config.Shutdown(shutdownCtx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Shutdown error = %v, want deadline exceeded", err)
+	}
+	select {
+	case err := <-canceled:
+		t.Fatalf("provider canceled before force close: %v", err)
+	default:
+	}
+	// Mirror cmd/api's fallback once Shutdown runs out of time.
+	if err := s.Config.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-canceled:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("provider context error = %v, want canceled", err)
+		}
+	case <-clientCtx.Done():
+		t.Fatal("provider context remained active after Server.Close")
+	}
+	awaitSignal(t, closed)
+	body, err := io.ReadAll(response.Body)
+	if response.StatusCode != 200 || err == nil || errors.Is(err, context.DeadlineExceeded) ||
+		!strings.Contains(string(body), "first") || strings.Contains(string(body), "[DONE]") {
+		t.Fatalf("status = %d, body = %q, error = %v", response.StatusCode, body, err)
+	}
+}
+
+func TestStreamFinishSequence(t *testing.T) {
+	text := model.Chunk{Content: "hello"}
+	finish := model.Chunk{FinishReason: "stop"}
+	usage := model.Chunk{Usage: &model.Usage{TotalTokens: 3}}
+	done := model.Chunk{Done: true}
+	for _, tc := range []struct {
+		name      string
+		chunks    []model.Chunk
+		status    int
+		success   bool
+		wantUsage bool
+	}{
+		{"done first", []model.Chunk{done}, 502, false, false},
+		{"missing finish", []model.Chunk{text, done}, 200, false, false},
+		{"duplicate finish", []model.Chunk{finish, finish, done}, 200, false, false},
+		{"content after finish", []model.Chunk{finish, text, done}, 200, false, false},
+		{"missing done after finish", []model.Chunk{text, finish}, 200, false, false},
+		{"early usage", []model.Chunk{usage, finish, done}, 502, false, false},
+		{"duplicate usage", []model.Chunk{finish, usage, usage, done}, 200, false, true},
+		{"valid without usage", []model.Chunk{text, finish, done}, 200, true, false},
+		{"valid with usage", []model.Chunk{text, finish, usage, done}, 200, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			chunks := tc.chunks
+			closed := make(chan struct{})
+			provider := streamProvider{open: func(context.Context, model.CompletionRequest) (model.Stream, error) {
+				return &testStream{closed: closed, recv: func(context.Context) (model.Chunk, error) {
+					if len(chunks) == 0 {
+						return model.Chunk{}, io.ErrUnexpectedEOF
+					}
+					chunk := chunks[0]
+					chunks = chunks[1:]
+					return chunk, nil
+				}}, nil
+			}}
+			s := streamServer(provider, streamLimits{first: time.Second, total: 3 * time.Second, write: time.Second})
+			s.Start()
+			defer s.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			response := postStream(t, s, ctx)
+			defer response.Body.Close()
+			raw, err := io.ReadAll(response.Body)
+			body := string(raw)
+			if err != nil || response.StatusCode != tc.status ||
+				strings.Contains(body, "data: [DONE]") != tc.success ||
+				strings.Contains(body, "upstream_error") == tc.success ||
+				strings.Contains(body, "\"usage\"") != tc.wantUsage {
+				t.Fatalf("status = %d, body = %q, error = %v", response.StatusCode, body, err)
+			}
+			if tc.success {
+				finishIndex := strings.Index(body, "\"finish_reason\":\"stop\"")
+				doneIndex := strings.Index(body, "data: [DONE]")
+				if finishIndex < 0 || finishIndex >= doneIndex {
+					t.Fatalf("finish event must precede DONE: %q", body)
+				}
+			}
+			awaitSignal(t, closed)
+		})
+	}
+}
+
 func TestStreamFailures(t *testing.T) {
 	for _, tc := range []struct {
 		name     string

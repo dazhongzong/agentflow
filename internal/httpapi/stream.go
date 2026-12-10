@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/dazhongzong/agentflow/internal/gateway"
@@ -46,10 +47,15 @@ func (api inferenceAPI) stream(c *gin.Context, call gateway.Call) {
 	}
 	created := time.Now().Unix()
 	id := "chatcmpl-" + authRequestID(request)
+	var end streamEnd
 	for {
 		chunk, err := stream.Recv(ctx)
 		if err != nil {
 			api.streamFailure(c, ctx, err)
+			return
+		}
+		if !end.accept(chunk) {
+			api.streamFailure(c, ctx, gateway.ErrUpstream)
 			return
 		}
 		frame, err := streamFrame(id, created, call, chunk)
@@ -87,6 +93,36 @@ func (api inferenceAPI) stream(c *gin.Context, call gateway.Call) {
 			return
 		}
 	}
+}
+
+// A successful single-choice stream finishes once before DONE. Usage, when
+// supplied, belongs to the finish event or a separate event before DONE.
+type streamEnd struct {
+	finished  bool
+	usageSeen bool
+}
+
+func (s *streamEnd) accept(chunk model.Chunk) bool {
+	if chunk.Done {
+		return s.finished && chunk.Role == "" && chunk.Content == "" && chunk.FinishReason == "" && chunk.Usage == nil
+	}
+	if s.finished && (chunk.Role != "" || chunk.Content != "" || chunk.FinishReason != "") {
+		return false
+	}
+	if chunk.FinishReason != "" {
+		switch strings.TrimSpace(chunk.FinishReason) {
+		case "", "tool_calls", "function_call":
+			return false
+		}
+		s.finished = true
+	}
+	if chunk.Usage != nil {
+		if !s.finished || s.usageSeen {
+			return false
+		}
+		s.usageSeen = true
+	}
+	return true
 }
 
 func streamFrame(id string, created int64, call gateway.Call, chunk model.Chunk) ([]byte, error) {
