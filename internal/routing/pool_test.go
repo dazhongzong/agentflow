@@ -174,3 +174,55 @@ func TestProbeHealthAndExit(t *testing.T) {
 		t.Fatal("probe workers did not exit")
 	}
 }
+
+func TestHealthRecoveryDoesNotFreeActiveTrial(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		result outcome
+	}{
+		{"stale success", success},
+		{"stale failure", failure},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := pool(t, Weighted, endpoint("a", 1, 8))
+			now := time.Now()
+			for range failureThreshold {
+				p.acquire(now, -1).release(failure, now)
+			}
+			openUntil := now.Add(cooldown)
+			trial := p.acquire(openUntil, -1)
+			if trial == nil {
+				t.Fatal("half-open trial was not admitted")
+			}
+			p.recordHealth(0, trial.generation, false)
+			if p.acquire(openUntil, -1) != nil {
+				t.Fatal("unhealthy endpoint admitted a request")
+			}
+			p.recordHealth(0, p.states[0].generation, true)
+			if p.states[0].unhealthy {
+				t.Fatal("health did not recover")
+			}
+			if p.acquire(openUntil, -1) != nil {
+				t.Fatal("health recovery admitted a second half-open trial")
+			}
+
+			trial.release(tc.result, openUntil)
+			state := p.states[0]
+			if state.inflight != 0 || state.failures != failureThreshold || !state.openUntil.Equal(openUntil) {
+				t.Fatalf("stale trial changed breaker state: %+v", state)
+			}
+			next := p.acquire(openUntil, -1)
+			if next == nil {
+				t.Fatal("old trial did not release its qualification")
+			}
+			trial.release(neutral, openUntil)
+			if p.acquire(openUntil, -1) != nil {
+				t.Fatal("duplicate old release cleared the replacement trial")
+			}
+			next.release(success, openUntil)
+			if !p.states[0].openUntil.IsZero() || p.states[0].failures != 0 {
+				t.Fatal("current successful trial did not close the breaker")
+			}
+		})
+	}
+}

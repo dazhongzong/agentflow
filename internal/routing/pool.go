@@ -47,7 +47,7 @@ type endpointState struct {
 	unhealthy  bool
 	failures   int
 	openUntil  time.Time
-	trial      bool
+	trial      *lease
 	generation uint64
 }
 
@@ -93,7 +93,7 @@ func (p *Pool) acquire(now time.Time, exclude int) *lease {
 	var total int64
 	for i := range p.states {
 		s := &p.states[i]
-		if i == exclude || s.unhealthy || s.inflight >= p.endpoints[i].Capacity || now.Before(s.openUntil) || s.trial {
+		if i == exclude || s.unhealthy || s.inflight >= p.endpoints[i].Capacity || now.Before(s.openUntil) || s.trial != nil {
 			continue
 		}
 		if p.strategy == LeastInflight {
@@ -115,8 +115,11 @@ func (p *Pool) acquire(now time.Time, exclude int) *lease {
 	s := &p.states[best]
 	s.weight -= total
 	s.inflight++
-	s.trial = !s.openUntil.IsZero()
-	return &lease{pool: p, index: best, generation: s.generation}
+	l := &lease{pool: p, index: best, generation: s.generation}
+	if !s.openUntil.IsZero() {
+		s.trial = l
+	}
+	return l
 }
 
 func (l *lease) release(result outcome, now time.Time) {
@@ -126,11 +129,14 @@ func (l *lease) release(result outcome, now time.Time) {
 		defer p.mu.Unlock()
 		s := &p.states[l.index]
 		s.inflight--
+		// The lease owns the trial slot even if a health transition made its result stale.
+		wasTrial := s.trial == l
+		if wasTrial {
+			s.trial = nil
+		}
 		if s.generation != l.generation {
 			return
 		}
-		wasTrial := s.trial
-		s.trial = false
 		switch result {
 		case success:
 			s.failures = 0
@@ -191,8 +197,6 @@ func (p *Pool) recordHealth(i int, generation uint64, healthy bool) {
 	if generation == s.generation && s.unhealthy == healthy {
 		s.unhealthy = !healthy
 		s.generation++
-		s.trial = false
-		s.failures = 0
 		s.weight = 0
 	}
 }
