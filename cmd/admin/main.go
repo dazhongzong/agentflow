@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/dazhongzong/agentflow/internal/auth"
+	"github.com/dazhongzong/agentflow/internal/billing"
 	"github.com/dazhongzong/agentflow/internal/config"
 	"github.com/dazhongzong/agentflow/internal/platform/db"
 )
@@ -33,6 +34,7 @@ func run(ctx context.Context, args []string, output io.Writer) (err error) {
 	flags := flag.NewFlagSet("agentflow-admin", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	var execute func(context.Context, *auth.Service) (any, error)
+	var executeBilling billingCommand
 	switch args[0] {
 	case "bootstrap":
 		slug := flags.String("tenant", "", "new tenant slug")
@@ -55,7 +57,10 @@ func run(ctx context.Context, args []string, output io.Writer) (err error) {
 			return nil, service.RevokeOperator(ctx, *tenant, *user)
 		}
 	default:
-		return usage()
+		executeBilling = parseBilling(args[0], flags)
+		if executeBilling == nil {
+			return usage()
+		}
 	}
 	if err := flags.Parse(args[1:]); err != nil || flags.NArg() != 0 {
 		return usage()
@@ -72,6 +77,13 @@ func run(ctx context.Context, args []string, output io.Writer) (err error) {
 	defer func() { err = errors.Join(err, db.Close(database.SQL)) }()
 	call, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
+	if executeBilling != nil {
+		result, err := executeBilling(call, billing.New(database.GORM))
+		if err != nil || result == nil {
+			return err
+		}
+		return json.NewEncoder(output).Encode(result)
+	}
 	result, err := execute(call, auth.NewService(auth.NewPostgresStore(database.GORM)))
 	if err != nil || result == nil {
 		return err
@@ -83,5 +95,5 @@ func run(ctx context.Context, args []string, output io.Writer) (err error) {
 }
 
 func usage() error {
-	return errors.New("usage: agentflow-admin bootstrap --tenant SLUG --user NAME [--ttl DURATION] | reissue-operator --tenant-id UUID --user-id UUID [--ttl DURATION] | revoke-operator --tenant-id UUID --user-id UUID")
+	return errors.New("usage: agentflow-admin bootstrap --tenant SLUG --user NAME [--ttl DURATION] | reissue-operator --tenant-id UUID --user-id UUID [--ttl DURATION] | revoke-operator --tenant-id UUID --user-id UUID | open-account | pending-billing | recover-billing | settle-billing | release-billing (see AF-07 task card)")
 }

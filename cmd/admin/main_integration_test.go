@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/dazhongzong/agentflow/internal/auth"
+	"github.com/dazhongzong/agentflow/internal/billing"
 	"github.com/dazhongzong/agentflow/internal/config"
 	"github.com/dazhongzong/agentflow/internal/platform/db"
 )
@@ -75,5 +77,62 @@ func TestOperatorCLI(t *testing.T) {
 	}
 	if _, err := service.AuthenticateOperator(ctx, replacement.Credential, replacement.TenantID); !errors.Is(err, auth.ErrUnauthenticated) {
 		t.Fatal("replacement credential remained usable after CLI revoke")
+	}
+}
+
+func TestBillingCLI(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cfg, err := config.LoadDatabase()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(os.Getenv("AF_TEST_COMPOSE_PROJECT"), "agentflow-af01c-") ||
+		os.Getenv("AF_POSTGRES_PORT") == "" ||
+		!strings.HasSuffix(strings.SplitN(cfg.URL, "?", 2)[0], "@127.0.0.1:"+os.Getenv("AF_POSTGRES_PORT")+"/agentflow") {
+		t.Fatal("use make test-db to provision isolated billing dependencies")
+	}
+	database, err := db.Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close(database.SQL)
+	var tenant string
+	if err := database.SQL.QueryRowContext(ctx, "INSERT INTO tenants(slug) VALUES($1) RETURNING id", strings.ToLower(rand.Text())).Scan(&tenant); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	command := func(name string, args ...string) error {
+		out.Reset()
+		return run(ctx, append([]string{name, "--tenant-id", tenant}, args...), &out)
+	}
+	for range 2 {
+		if err := command("open-account", "--amount", "128"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store := billing.New(database.GORM)
+	if err := store.Reserve(ctx, tenant, "cli-recovery", billing.MockModel, billing.MockPriceVersion); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.SQL.ExecContext(ctx, "UPDATE requests SET created_at=statement_timestamp()-interval '181 seconds' WHERE tenant_id=$1", tenant); err != nil {
+		t.Fatal(err)
+	}
+	if err := command("recover-billing", "--request-id", "cli-recovery"); err != nil {
+		t.Fatal(err)
+	}
+	if err := command("pending-billing"); err != nil || !strings.Contains(out.String(), "cli-recovery") {
+		t.Fatalf("missing pending record: %s (%v)", out.String(), err)
+	}
+	if err := command("release-billing", "--request-id", "cli-recovery"); !errors.Is(err, billing.ErrInvalid) {
+		t.Fatalf("release without evidence: %v", err)
+	}
+	for range 2 {
+		if err := command("release-billing", "--request-id", "cli-recovery", "--evidence-ref", "trace:verified-no-dispatch"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := command("pending-billing"); err != nil || strings.TrimSpace(out.String()) != "[]" {
+		t.Fatalf("unexpected pending records: %s (%v)", out.String(), err)
 	}
 }

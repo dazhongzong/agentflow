@@ -1,0 +1,200 @@
+package billing
+
+import (
+	"context"
+	"errors"
+	"math"
+	"regexp"
+
+	"gorm.io/gorm"
+)
+
+const (
+	MockModel              = "mock"
+	MockPriceVersion       = "mock-v1"
+	MockHold         int64 = 64
+	MaxTokens        int64 = 1_000_000_000
+
+	Reserved = "reserved"
+	Pending  = "pending"
+	Settled  = "settled"
+	Released = "released"
+
+	Known       = "known"
+	Unknown     = "unknown"
+	NotExecuted = "not_executed"
+)
+
+var (
+	ErrBudget      = errors.New("insufficient mock budget")
+	ErrUnavailable = errors.New("billing unavailable")
+	ErrReplay      = errors.New("budget request already exists")
+	ErrConflict    = errors.New("billing parameters conflict")
+	ErrNotFound    = errors.New("billing record not found")
+	ErrInvalid     = errors.New("invalid billing parameters or evidence")
+	evidenceRef    = regexp.MustCompile("^[A-Za-z0-9._:-]{1,120}$")
+)
+
+type Evidence struct {
+	Kind          string
+	Input, Output int64
+	Ref           string
+}
+
+func (e Evidence) valid(reconcile bool) bool {
+	if reconcile && (!evidenceRef.MatchString(e.Ref) || e.Kind == Unknown) || !reconcile && e.Ref != "" {
+		return false
+	}
+	switch e.Kind {
+	case Known:
+		return e.Input >= 0 && e.Input <= MaxTokens && e.Output >= 0 &&
+			e.Output <= MaxTokens-e.Input && e.Input+e.Output > 0
+	case Unknown, NotExecuted:
+		return e.Input == 0 && e.Output == 0
+	default:
+		return false
+	}
+}
+
+// Store shares the platform GORM pool. Its transactions contain only SQL.
+type Store struct{ db *gorm.DB }
+
+func New(db *gorm.DB) *Store { return &Store{db: db} }
+
+type Account struct {
+	Initial   int64
+	Available int64
+	Held      int64
+	Spent     int64
+}
+
+func lockAccount(tx *gorm.DB, tenant string, account *Account) error {
+	q := tx.Raw("SELECT initial, available, held, spent FROM accounts WHERE tenant_id = ? FOR UPDATE", tenant).Scan(account)
+	if q.Error != nil {
+		return q.Error
+	}
+	if q.RowsAffected == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) transaction(ctx context.Context, fn func(*gorm.DB) error) error {
+	err := s.db.WithContext(ctx).Transaction(fn)
+	switch {
+	case err == nil, errors.Is(err, ErrBudget), errors.Is(err, ErrConflict),
+		errors.Is(err, ErrReplay), errors.Is(err, ErrNotFound):
+		return err
+	default:
+		// Includes an uncertain COMMIT. Callers must not treat it as rollback.
+		return ErrUnavailable
+	}
+}
+
+func (s *Store) OpenAccount(ctx context.Context, tenant string, amount int64) (Account, error) {
+	if tenant == "" || amount < 0 {
+		return Account{}, ErrInvalid
+	}
+	var account Account
+	err := s.transaction(ctx, func(tx *gorm.DB) error {
+		created := tx.Exec("INSERT INTO accounts (tenant_id, initial, available) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
+			tenant, amount, amount)
+		if created.Error != nil {
+			return created.Error
+		}
+		if err := lockAccount(tx, tenant, &account); err != nil {
+			return err
+		}
+		if account.Initial != amount {
+			return ErrConflict
+		}
+		if created.RowsAffected == 0 {
+			return nil
+		}
+		if err := tx.Exec("INSERT INTO price_versions (tenant_id, model, version, input_rate, output_rate) VALUES (?, ?, ?, 2, 8)",
+			tenant, MockModel, MockPriceVersion).Error; err != nil {
+			return err
+		}
+		return appendLedger(tx, tenant, nil, "open", amount, 0, 0)
+	})
+	return account, err
+}
+
+type reservation struct {
+	Model, PriceVersion, State, Reason string
+	Amount, InputRate, OutputRate      int64
+}
+
+func loadReservation(tx *gorm.DB, tenant, id string, row *reservation) error {
+	q := tx.Raw(`SELECT r.model, r.price_version, v.state, v.reason, v.amount, p.input_rate, p.output_rate
+		FROM requests r JOIN reservations v USING (tenant_id, request_id)
+		JOIN price_versions p ON (p.tenant_id, p.model, p.version) = (r.tenant_id, r.model, r.price_version)
+		WHERE r.tenant_id = ? AND r.request_id = ?`, tenant, id).Scan(row)
+	if q.Error != nil {
+		return q.Error
+	}
+	if q.RowsAffected == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) Reserve(ctx context.Context, tenant, id, model, version string) error {
+	if tenant == "" || id == "" || len(id) > 100 || model == "" || version == "" {
+		return ErrInvalid
+	}
+	return s.transaction(ctx, func(tx *gorm.DB) error {
+		var account Account
+		if err := lockAccount(tx, tenant, &account); err != nil {
+			if errors.Is(err, ErrNotFound) {
+				return ErrBudget
+			}
+			return err
+		}
+		var old reservation
+		err := loadReservation(tx, tenant, id, &old)
+		switch {
+		case err == nil:
+			if old.Model != model || old.PriceVersion != version || old.Amount != MockHold {
+				return ErrConflict
+			}
+			return ErrReplay
+		case !errors.Is(err, ErrNotFound):
+			return err
+		}
+		if account.Available < MockHold {
+			return ErrBudget
+		}
+		if err := tx.Exec("INSERT INTO requests (tenant_id, request_id, model, price_version) VALUES (?, ?, ?, ?)",
+			tenant, id, model, version).Error; err != nil {
+			return err
+		}
+		if err := tx.Exec("INSERT INTO reservations (tenant_id, request_id, amount, state) VALUES (?, ?, ?, ?)",
+			tenant, id, MockHold, Reserved).Error; err != nil {
+			return err
+		}
+		if err := tx.Exec("UPDATE accounts SET available = available - ?, held = held + ? WHERE tenant_id = ?",
+			MockHold, MockHold, tenant).Error; err != nil {
+			return err
+		}
+		return appendLedger(tx, tenant, id, "reserve", -MockHold, MockHold, 0)
+	})
+}
+
+func appendLedger(tx *gorm.DB, tenant string, id any, kind string, available, held, spent int64) error {
+	return tx.Exec(`INSERT INTO ledger_entries (tenant_id, request_id, kind, available_delta, held_delta, spent_delta)
+		VALUES (?, ?, ?, ?, ?, ?)`, tenant, id, kind, available, held, spent).Error
+}
+
+func cost(e Evidence, inputRate, outputRate int64) (int64, bool) {
+	if inputRate < 0 || outputRate < 0 ||
+		e.Input != 0 && inputRate > math.MaxInt64/e.Input ||
+		e.Output != 0 && outputRate > math.MaxInt64/e.Output {
+		return 0, false
+	}
+	input, output := e.Input*inputRate, e.Output*outputRate
+	if output > math.MaxInt64-input {
+		return 0, false
+	}
+	return input + output, true
+}

@@ -91,7 +91,11 @@ if [[ "$mode" == integration ]]; then
     "${compose[@]}" stop redis
 
     "$3" up
-    test "$("$3" version)" = 'migration version 1'
+    test "$( "$3" version)" = 'migration version 2'
+    "$3" down
+    test "$( "$3" version)" = 'migration version 1'
+    test "$(psql -d agentflow -c "SELECT bool_and(to_regclass(name) IS NULL)
+        FROM unnest(ARRAY['accounts', 'requests', 'reservations', 'usage_records', 'price_versions', 'ledger_entries']) AS name")" = t
     "$3" down
     test "$("$3" version)" = 'no migration version'
     test "$(psql -d agentflow -c "SELECT bool_and(to_regclass(name) IS NULL)
@@ -142,6 +146,7 @@ if [[ "$mode" == integration ]]; then
     test "$(psql -d af01b_migrations_bad_down -c 'SELECT version, dirty FROM schema_migrations')" = '-1|t'
     echo 'Migrations: empty, up, repeated up, down, version and dirty failures verified with Redis offline'
     start_dependencies redis
+    go test -race -tags=integration -run "^TestBilling" -count=1 -timeout=45s -v ./internal/billing ./internal/httpapi ./cmd/admin
 fi
 
 start_api() {

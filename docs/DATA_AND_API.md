@@ -7,12 +7,19 @@
 | operator_credentials | user_id、摘要、创建及到期时间、撤销时间 |
 | api_keys | tenant_id, prefix, digest, scopes, status, expires_at；digest unique，轮换支持有限过渡期 |
 | audit_events | tenant_id、操作者或本地 CLI 来源、动作、目标 ID、请求 ID、时间 |
-| model_routes, provider_endpoints, price_versions | model, endpoint, weight, capability, price/input/output, currency, effective_at；provider secret ref 不存明文 |
-| requests | tenant_id, request_id, idempotency_key, status, route, timestamps；租户幂等键唯一（可空） |
-| usage_records | request_id unique, input/output tokens nullable, source, status, price_version_id, raw evidence metadata |
-| accounts, reservations, ledger_entries | integer micro-units, currency, request_id；reservation unique；ledger (request_id, entry_kind) unique；append-only；余额更新、流水和状态同事务 |
+| model_routes, provider_endpoints | model, endpoint, weight, capability；provider secret ref 不存明文 |
+| requests, price_versions | 同租户 request ID 与逻辑模型、不可变费率版本；不接收客户端幂等键 |
+| usage_records | 同租户请求按来源最多一条 Provider 证据、一条对账证据，未知用量时 Token 可空 |
+| accounts, reservations, ledger_entries | BIGINT 模拟微单位；同租户请求唯一预留与唯一终态流水，账本追加写入 |
 
-表按任务迁移创建，避免空壳全量表。金额、费率精度与舍入规则在 AF-07 冻结；退款/调整通过新流水而非覆盖历史。
+表按任务迁移创建。
+
+### 模拟账本
+
+初始额等于可用、冻结和已花费之和，各项非负。请求绑定同租户不可变费率，Mock 输入/输出 2/8，预留 64。费用按整数 Token 乘费率相加并检查溢出。锁定账户的短事务同时写入余额、预留状态和流水，Provider 在事务外执行。
+
+Reserved 表示已冻结。可信 usage 在预留范围内转为 Settled 并退回差额，明确未执行转为 Released 并退回全部。未知用量、费用超界或溢出转为 Pending 并保留冻结额及证据。SSE 以合法 DONE 上游用量为准，include_usage 仅控制输出。相同操作重放不重复扣费，冲突证据拒绝。CLI 与部署恢复限制见 [AF-07](tasks/AF-07.md)。
+
 ## Redis
 
 AF-06 使用 `af:quota:{tenant}:windows` 与 `...:requests` 两个 Hash 保存固定窗口计数和请求记录，`...:inflight` ZSet 保存租约截止时间。Lua 在同一哈希槽内检查并更新三种额度。每次扫描最多 64 个过期租约，正常租约 180 秒，幂等凭据 240 秒，窗口字段保留 300 秒以支持跨窗口结算。Redis TIME 决定 60 秒窗口，窗口不会随请求滑动。
@@ -25,6 +32,7 @@ AF-06 使用 `af:quota:{tenant}:windows` 与 `...:requests` 两个 Hash 保存�
 - `POST /v1/chat/completions` 使用租户 API Key 及模型权限，支持普通 JSON 和 SSE，仅提供约定的 OpenAI 字段子集。
 - 错误使用 HTTP status 及 `{"error":{"message":"…","type":"…","code":"…"}}`，响应头返回请求 ID。错误不泄漏上游密钥或敏感配置。
 
+- 模拟余额不足或账户未开立返回 402 budget_exceeded。PG 异常或预算预留应答未知返回 503 billing_unavailable，预留未确认时不调用 Provider。若 SSE 已提交，结算失败发送脱敏 billing_unavailable 或中止连接，省略 DONE。
 - 租户 RPM、TPM 或并发配额超限返回 `429 quota_exceeded`；Redis 异常、重复请求 ID 或预留结果未知返回 `503 quota_unavailable`，且不调用 Provider。所有候选实例不可用或均满载时立即返回 `503 model_unavailable`。AF-05 实例容量在进程内跨租户共享。
 
 AF-03 的 Mock 逻辑模型为 `mock`，启动时从 `AF_MOCK_TENANTS` 读取可访问租户 UUID 列表，缺省无授权。模型列表与调用共用授权，未知或未授权模型均返回 404。上游模型名只在 Provider 请求中使用。
