@@ -87,6 +87,7 @@ if [[ "$mode" == integration ]]; then
     go test -tags=integration -count=1 -timeout=30s -v ./internal/platform/db
     export AF_TEST_COMPOSE_PROJECT="$project" AF_TEST_COMPOSE_FILE="$(pwd)/deploy/compose/compose.yml"
     go test -tags=integration -count=1 -timeout=60s -v ./internal/platform/redis
+    go test -race -tags=integration -run "^TestQuota" -count=1 -timeout=40s -v ./internal/quota ./internal/httpapi
     "${compose[@]}" stop redis
 
     "$3" up

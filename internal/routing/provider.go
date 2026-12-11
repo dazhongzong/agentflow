@@ -30,6 +30,16 @@ func (p *Pool) OpenStream(ctx context.Context, req model.CompletionRequest) (mod
 			_ = stream.Close()
 			if err == nil {
 				err = ctx.Err()
+			} else if errors.Is(err, model.ErrNotExecuted) {
+				// A returned stream makes non-execution uncertain.
+				switch {
+				case errors.Is(err, context.DeadlineExceeded):
+					err = context.DeadlineExceeded
+				case errors.Is(err, context.Canceled):
+					err = context.Canceled
+				default:
+					err = model.ErrInvalidStream
+				}
 			}
 			return nil, err, false
 		}
