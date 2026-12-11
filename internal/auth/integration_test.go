@@ -125,7 +125,7 @@ func TestManagementHTTPAndCredentialIsolation(t *testing.T) {
 	gin.SetMode(gin.ReleaseMode)
 	router := httpapi.NewRouter(slog.New(slog.NewJSONHandler(&logs, nil)), &atomic.Bool{})
 	httpapi.RegisterAuthRoutes(router, f.svc)
-	httpapi.RegisterInferenceRoutes(router, f.svc, gateway.NewService(model.NewRegistry(map[string]model.Binding{model.MockID: {Upstream: "mock-local", Provider: model.Mock{}}}, map[string][]string{a.TenantID: {model.MockID}}), 30*time.Second))
+	httpapi.RegisterInferenceRoutes(router, f.svc, gateway.NewService(model.NewRegistry(map[string]model.Binding{model.MockID: {Upstream: "mock-local", Provider: model.Mock{}}}, map[string][]string{a.TenantID: {model.MockID}}), 30*time.Second), nil)
 	keyPath := "/api/v1/keys"
 	tenant := "?tenant_id=" + a.TenantID
 

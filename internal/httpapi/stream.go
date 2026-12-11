@@ -10,6 +10,7 @@ import (
 
 	"github.com/dazhongzong/agentflow/internal/gateway"
 	"github.com/dazhongzong/agentflow/internal/model"
+	"github.com/dazhongzong/agentflow/internal/quota"
 	"github.com/gin-gonic/gin"
 )
 
@@ -20,7 +21,7 @@ type streamLimits struct {
 	first, total, write time.Duration
 }
 
-func (api inferenceAPI) stream(c *gin.Context, call gateway.Call) {
+func (api inferenceAPI) stream(c *gin.Context, call gateway.Call, actual *int) {
 	request := c.Request.Context()
 	controller := http.NewResponseController(c.Writer)
 	// The request body has reached EOF. A leftover read deadline would also
@@ -36,17 +37,22 @@ func (api inferenceAPI) stream(c *gin.Context, call gateway.Call) {
 	first := time.AfterFunc(api.streamLimits.first, func() { cancel(context.DeadlineExceeded) })
 	defer first.Stop()
 
+	*actual = quota.UnknownUsage
 	stream, err := call.OpenStream(ctx)
 	if stream != nil {
 		defer func() { cancel(nil); _ = stream.Close() }()
 	}
 	if err != nil || stream == nil {
+		if stream == nil && knownNotExecuted(err) {
+			*actual = 0
+		}
 		api.streamFailure(c, ctx, err)
 		return
 	}
 	created := time.Now().Unix()
 	id := "chatcmpl-" + authRequestID(request)
 	var end model.StreamEnd
+	usage := quota.UnknownUsage
 	for {
 		chunk, err := stream.Recv(ctx)
 		if err != nil {
@@ -56,6 +62,12 @@ func (api inferenceAPI) stream(c *gin.Context, call gateway.Call) {
 		if !end.Accept(chunk) {
 			api.streamFailure(c, ctx, gateway.ErrUpstream)
 			return
+		}
+		if chunk.Usage != nil {
+			usage = usageTokens(chunk.Usage)
+		}
+		if chunk.Done {
+			*actual = usage
 		}
 		frame, err := streamFrame(id, created, call, chunk)
 		if err != nil {

@@ -14,14 +14,18 @@
 
 表按任务迁移创建，避免空壳全量表。金额、费率精度与舍入规则在 AF-07 冻结；退款/调整通过新流水而非覆盖历史。
 ## Redis
-`af:rl:{tenant:model}:rpm` / `...:tpm` / `...:inflight`（Lua、TTL、同哈希槽；算法与预留策略 AF-06 定义）；`af:key:<digest>` 短 TTL + 撤销版本/失效；`af:health:<endpoint>`。初期单 Redis；敏感操作缓存失效要求明确，无法校验时 fail closed。不要使用 KEYS 扫描生产 key；Lua 脚本有界。
+
+AF-06 使用 `af:quota:{tenant}:windows` 与 `...:requests` 两个 Hash 保存固定窗口计数和请求记录，`...:inflight` ZSet 保存租约截止时间。Lua 在同一哈希槽内检查并更新三种额度。每次扫描最多 64 个过期租约，正常租约 180 秒，幂等凭据 240 秒，窗口字段保留 300 秒以支持跨窗口结算。Redis TIME 决定 60 秒窗口，窗口不会随请求滑动。
+
+每个已准入 Mock 请求计 1 RPM 并预留 8 Token。非流式成功结果或到达合法 DONE 的 SSE 按可信上游 usage 修正原窗口，与 include_usage 无关。缺失或不可信 usage 保留预估，明确未执行时仅退还 TPM。SSE 持有租约直至上游关闭。清理使用独立 1 秒 Context，无法确认清理时由租约回收。API Key 仍由 PostgreSQL 实时校验。时钟与状态丢失及部署边界见 [AF-06](tasks/AF-06.md)。
+
 ## 外部推理 API（Data Plane）
 
 - `GET /v1/models` 列出当前租户可调用的模型。
 - `POST /v1/chat/completions` 使用租户 API Key 及模型权限，支持普通 JSON 和 SSE，仅提供约定的 OpenAI 字段子集。
 - 错误使用 HTTP status 及 `{"error":{"message":"…","type":"…","code":"…"}}`，响应头返回请求 ID。错误不泄漏上游密钥或敏感配置。
 
-- 租户限流（RPM/TPM）或并发配额超限返回 `429`。所有候选实例不可用或均满载时立即返回 `503 model_unavailable`。AF-05 实例容量在进程内跨租户共享。
+- 租户 RPM、TPM 或并发配额超限返回 `429 quota_exceeded`；Redis 异常、重复请求 ID 或预留结果未知返回 `503 quota_unavailable`，且不调用 Provider。所有候选实例不可用或均满载时立即返回 `503 model_unavailable`。AF-05 实例容量在进程内跨租户共享。
 
 AF-03 的 Mock 逻辑模型为 `mock`，启动时从 `AF_MOCK_TENANTS` 读取可访问租户 UUID 列表，缺省无授权。模型列表与调用共用授权，未知或未授权模型均返回 404。上游模型名只在 Provider 请求中使用。
 

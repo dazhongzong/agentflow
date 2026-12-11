@@ -65,18 +65,25 @@ func (s *Service) Complete(ctx context.Context, prepared Call) (model.Completion
 	call, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 	if err := ctx.Err(); err != nil {
-		return model.CompletionResponse{}, err
+		return model.CompletionResponse{}, errors.Join(err, model.ErrNotExecuted)
 	}
 	response, err := prepared.provider.Complete(call, prepared.request)
+	if err != nil {
+		response = model.CompletionResponse{}
+	}
+	safe := error(nil)
+	if errors.Is(err, model.ErrNotExecuted) || errors.Is(err, ErrUnavailable) {
+		safe = model.ErrNotExecuted
+	}
 	switch {
 	case ctx.Err() != nil:
-		return model.CompletionResponse{}, ctx.Err()
+		return response, errors.Join(ctx.Err(), safe)
 	case errors.Is(call.Err(), context.DeadlineExceeded), errors.Is(err, context.DeadlineExceeded):
-		return model.CompletionResponse{}, ErrTimeout
+		return response, errors.Join(ErrTimeout, safe)
 	case errors.Is(err, ErrUnavailable):
 		return model.CompletionResponse{}, ErrUnavailable
 	case err != nil:
-		return model.CompletionResponse{}, ErrUpstream
+		return response, errors.Join(ErrUpstream, safe)
 	default:
 		return response, nil
 	}

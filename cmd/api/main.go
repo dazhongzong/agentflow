@@ -21,6 +21,7 @@ import (
 	"github.com/dazhongzong/agentflow/internal/model"
 	"github.com/dazhongzong/agentflow/internal/platform/db"
 	"github.com/dazhongzong/agentflow/internal/platform/redis"
+	"github.com/dazhongzong/agentflow/internal/quota"
 	"github.com/dazhongzong/agentflow/internal/routing"
 	"github.com/gin-gonic/gin"
 	goredis "github.com/redis/go-redis/v9"
@@ -68,8 +69,8 @@ func run(logger *slog.Logger) (err error) {
 	mock := model.Mock{}
 	probeMock := func(ctx context.Context) error { return ctx.Err() }
 	endpoints, err := routing.New([]routing.Endpoint{
-		{ID: "mock-a", Weight: 2, Provider: mock, Probe: probeMock},
-		{ID: "mock-b", Weight: 1, Provider: mock, Probe: probeMock},
+		{ID: "mock-a", Weight: 2, Capacity: cfg.Traffic.MockEndpointCapacity, Provider: mock, Probe: probeMock},
+		{ID: "mock-b", Weight: 1, Capacity: cfg.Traffic.MockEndpointCapacity, Provider: mock, Probe: probeMock},
 	}, strategy, logger)
 	if err != nil {
 		return fmt.Errorf("initialize Mock routing: %w", err)
@@ -92,6 +93,12 @@ func run(logger *slog.Logger) (err error) {
 		return err
 	}
 	defer func() { err = errors.Join(err, redisClient.Close()) }()
+	limiter, err := quota.New(redisClient.Redis, quota.Limits{
+		RPM: cfg.Traffic.RPM, TPM: cfg.Traffic.TPM, Inflight: cfg.Traffic.Inflight,
+	})
+	if err != nil {
+		return err
+	}
 
 	listener, err := net.Listen("tcp", cfg.HTTPAddr)
 	if err != nil {
@@ -105,7 +112,7 @@ func run(logger *slog.Logger) (err error) {
 	)
 	authService := auth.NewService(auth.NewPostgresStore(database.GORM))
 	httpapi.RegisterAuthRoutes(router, authService)
-	httpapi.RegisterInferenceRoutes(router, authService, gateway.NewService(models, 30*time.Second))
+	httpapi.RegisterInferenceRoutes(router, authService, gateway.NewService(models, 30*time.Second), limiter)
 	server := &http.Server{
 		Handler:           router,
 		ReadHeaderTimeout: 5 * time.Second,
