@@ -1,11 +1,11 @@
 # Project status
 
-Current: AF-08 / REVIEW
-Last accepted task: AF-07
+Current: AF-08 / ACCEPTED
+Last accepted task: AF-08
 
-- 负责人批准 [AF-07 Token 计量与模拟账本](docs/tasks/AF-07.md) 最终验收。[PR #13](https://github.com/dazhongzong/agentflow/pull/13) 已审查提交 `7ec4263fbb51620e34b05043dac6adda8c793271` 的 [CI #48914052153](https://github.com/dazhongzong/agentflow/actions/runs/48914052153) 通过。
-- make check、10 轮真实 PostgreSQL 专项竞态测试和 git diff --check 通过。
-- [AF-08](docs/tasks/AF-08.md) 本地 make check、端到端验收与 [Ubuntu Mock 压测](https://github.com/dazhongzong/agentflow/actions/runs/48917938235/job/150449559877) 通过。真实 Provider 未授权、未测，Mock 证据待审查和负责人验收。
+- 负责人批准 [AF-08 Gateway Mock MVP](docs/tasks/AF-08.md) 最终验收。真实 Provider 验证暂缓，兼容范围、usage 语义与实际费用未测。
+- [PR #14](https://github.com/dazhongzong/agentflow/pull/14) 已审查提交 `3e47f337bb409b2093f0e992d56285203084816d` 的 [CI #48918569619](https://github.com/dazhongzong/agentflow/actions/runs/48918569619) 通过。本地 make check、遥测专项竞态与端到端验收通过。
+- [Ubuntu Mock 压测](https://github.com/dazhongzong/agentflow/actions/runs/48917938235/job/150449559877) 三组通过，6470 次成功请求的用量、配额和账本一致。WSL2 异常记录见任务卡。
 
 ## 非阻塞遗留风险
 
