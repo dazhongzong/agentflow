@@ -25,9 +25,3 @@ jobs:
           cache: false
       - run: docker compose version
       - run: make check
-      - name: AF-08 isolated Mock comparison
-        if: github.event.action == 'opened' && github.head_ref == 'codex/af-08-gateway-mvp' && github.run_attempt == 1
-        run: |
-          nproc
-          free -m
-          make load

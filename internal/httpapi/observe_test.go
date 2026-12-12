@@ -3,6 +3,8 @@ package httpapi
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -123,5 +125,28 @@ func TestObservedSSEErrorAfterHeaders(t *testing.T) {
 				t.Fatal("handler leaked")
 			}
 		}
+	}
+}
+
+func TestTraceCorrelation(t *testing.T) {
+	var output bytes.Buffer
+	r := NewRouter(slog.New(slog.NewJSONHandler(&output, nil)), &atomic.Bool{})
+	seen := map[string]bool{}
+	for range 2 {
+		req := httptest.NewRequest("private-method", "/private-path?key=private-query", nil)
+		req.Header.Set("X-Trace-ID", "private-trace")
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		trace := rec.Header().Get("X-Trace-ID")
+		if _, err := hex.DecodeString(trace); err != nil || len(trace) != 32 || seen[trace] {
+			t.Fatal("invalid trace ID")
+		}
+		seen[trace] = true
+		var line map[string]any
+		if strings.Contains(output.String(), "private-") || json.Unmarshal(output.Bytes(), &line) != nil ||
+			line["trace_id"] != trace || line["request_id"] != rec.Header().Get("X-Request-ID") {
+			t.Fatal("redaction or trace mismatch")
+		}
+		output.Reset()
 	}
 }

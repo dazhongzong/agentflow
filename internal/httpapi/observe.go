@@ -53,8 +53,13 @@ func accessLog(logger *slog.Logger, m *Metrics) gin.HandlerFunc {
 		defer func() {
 			elapsed := time.Since(o.start)
 			status := c.Writer.Status()
+			// Unmatched requests have no trusted route or method.
+			method := c.Request.Method
+			if c.FullPath() == "" {
+				method = "unknown"
+			}
 			attrs := []slog.Attr{slog.String("request_id", authRequestID(ctx)), slog.String("trace_id", trace),
-				slog.String("method", c.Request.Method), slog.String("route", c.FullPath()), slog.Int("status", status), slog.Duration("duration", elapsed)}
+				slog.String("method", method), slog.String("route", c.FullPath()), slog.Int("status", status), slog.Duration("duration", elapsed)}
 			if chat {
 				switch {
 				case ctx.Err() != nil:
