@@ -1,10 +1,12 @@
 # Project status
 
-Current: AF-07 / ACCEPTED
+Current: AF-08 / REVIEW
 Last accepted task: AF-07
 
 - 负责人批准 [AF-07 Token 计量与模拟账本](docs/tasks/AF-07.md) 最终验收。[PR #13](https://github.com/dazhongzong/agentflow/pull/13) 已审查提交 `7ec4263fbb51620e34b05043dac6adda8c793271` 的 [CI #48914052153](https://github.com/dazhongzong/agentflow/actions/runs/48914052153) 通过。
 - make check、10 轮真实 PostgreSQL 专项竞态测试和 git diff --check 通过。
+
+- [AF-08](docs/tasks/AF-08.md) 已实现 Mock 遥测、端到端验收和可复现压测。真实 Provider 未授权、未测，Mock 证据待审查和负责人验收。
 
 ## 非阻塞遗留风险
 

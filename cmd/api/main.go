@@ -107,10 +107,16 @@ func run(logger *slog.Logger) (err error) {
 	}
 
 	var ready atomic.Bool
-	router := httpapi.NewRouter(logger, &ready,
+	metrics := httpapi.NewMetrics(database.SQL)
+	access, flush := metrics.AccessLogger(os.Stdout)
+	defer flush()
+	router := httpapi.NewObservedRouter(access, &ready, metrics,
 		httpapi.Probe{Timeout: cfg.Database.PingTimeout, Pinger: database.SQL},
 		httpapi.Probe{Timeout: cfg.Redis.PingTimeout, Pinger: redisClient},
 	)
+	if err := metrics.RegisterScrape(router, os.Getenv("AF_METRICS_TOKEN")); err != nil {
+		return errors.Join(err, listener.Close())
+	}
 	authService := auth.NewService(auth.NewPostgresStore(database.GORM))
 	httpapi.RegisterAuthRoutes(router, authService)
 	httpapi.RegisterInferenceRoutes(router, authService, gateway.NewService(models, 30*time.Second), limiter, billing.New(database.GORM))

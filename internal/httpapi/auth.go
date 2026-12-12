@@ -224,6 +224,7 @@ func writeAuthError(c *gin.Context, err error) {
 }
 
 func writeError(c *gin.Context, status int, code, message string) {
+	recordError(c, code)
 	c.AbortWithStatusJSON(status, gin.H{"error": gin.H{
 		"message": message,
 		"type":    code,

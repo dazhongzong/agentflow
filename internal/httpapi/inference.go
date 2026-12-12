@@ -3,7 +3,6 @@ package httpapi
 import (
 	"context"
 	"errors"
-	"log/slog"
 	"net/http"
 	"os"
 	"time"
@@ -63,6 +62,13 @@ func (api inferenceAPI) complete(c *gin.Context) {
 		writeInferenceError(c, err)
 		return
 	}
+	o := observed(ctx)
+	if o != nil {
+		o.mode = "json"
+		if call.Stream {
+			o.mode = "sse"
+		}
+	}
 	id := authRequestID(ctx)
 	accounting := requestAccounting{
 		request: ctx, budget: api.budget, tenant: principal.TenantID,
@@ -70,7 +76,11 @@ func (api inferenceAPI) complete(c *gin.Context) {
 	}
 	if api.limiter != nil {
 		reserve, cancel := context.WithTimeout(ctx, time.Second)
+		started := time.Now()
 		err := api.limiter.Reserve(reserve, principal.TenantID, id)
+		if o != nil {
+			o.admit = time.Since(started)
+		}
 		cancel()
 		if err != nil {
 			if errors.Is(err, quota.ErrUnavailable) {
@@ -84,8 +94,18 @@ func (api inferenceAPI) complete(c *gin.Context) {
 	}
 	if api.budget != nil {
 		reserve, cancel := context.WithTimeout(ctx, time.Second)
+		started := time.Now()
 		err := api.budget.Reserve(reserve, principal.TenantID, id, call.Model, billing.MockPriceVersion)
+		if o != nil {
+			o.reserve = time.Since(started)
+		}
 		cancel()
+		if o != nil && err != nil {
+			o.result = "unknown"
+			if errors.Is(err, billing.ErrBudget) {
+				o.result = "denied"
+			}
+		}
 		if err != nil {
 			writeInferenceError(c, err)
 			return
@@ -150,6 +170,7 @@ func writeInferenceError(c *gin.Context, err error) {
 	case errors.Is(err, gateway.ErrTimeout), errors.Is(err, context.DeadlineExceeded):
 		writeError(c, http.StatusGatewayTimeout, "upstream_timeout", "provider timed out")
 	case errors.Is(err, context.Canceled):
+		recordError(c, "canceled")
 		return
 	default:
 		writeError(c, http.StatusBadGateway, "upstream_error", "provider request failed")
@@ -167,7 +188,9 @@ func (api inferenceAPI) settleQuota(request context.Context, tenant, id string, 
 		actual = int(evidence.Input + evidence.Output)
 	}
 	if err := api.limiter.Settle(ctx, tenant, id, actual); err != nil {
-		slog.WarnContext(ctx, "tenant quota settlement failed", "request_id", id)
+		if o := observed(request); o != nil {
+			o.quotaFailed = true
+		}
 	}
 }
 

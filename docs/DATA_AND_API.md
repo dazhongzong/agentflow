@@ -71,3 +71,22 @@ AF-04 的 `stream:true` 返回 HTTP SSE。每个数据事件为 OpenAI `chat.com
 ## 探针与指标端点
 
 `GET /healthz` 和 `GET /readyz` 供部署探针使用。`GET /metrics` 仅开放给内部受限采集端。
+
+### AF-08 Mock 观测契约
+
+沿用回环监听。启动前可用 `export AF_METRICS_TOKEN="$(openssl rand -hex 32)"` 生成独立密钥并通过受保护的凭据文件交给采集器。空值不注册路由，非空须为 64 位小写十六进制。只接受单个 `Authorization: Bearer <专用令牌>`，错误返回 401。业务 Key、人员凭证和 URL 参数均不能授权。禁止经外部代理转发。采集者可见全局汇总，不能向租户或 AI 客户端直接开放。建议每 15 秒抓取，限制一次并发抓取和 2 秒处理时限。
+
+每个请求继续使用服务端 `X-Request-ID`，新增随机 128 位小写十六进制 `X-Trace-ID`，忽略来访同名值。通过结构化访问日志的 request_id、trace_id 关联响应与服务端记录。日志仅写路由模板、方法、状态、耗时和推理结果等白名单字段，duration 和 ttft 单位为纳秒。访问日志单写入协程、1024 条缓冲，超载丢弃并计数，关停最多等 1 秒。日志不作为账本凭证。
+
+Prometheus 指标以 `agentflow_` 为前缀，不含身份、请求 ID、凭证、原始 URL、正文和自定义模型名。计数器随进程重启归零。同时导出 Go、进程及 database/sql 池指标。
+
+| 指标 | 采样与解释 |
+|---|---|
+| chat_requests_total | 每次 chat 结束计一次。mode 为 json、sse 或尚未通过解析授权的 unknown。status 为 HTTP 状态，outcome 为 ok、协议错误码、canceled、write_error 或兜底 http_error。响应已提交时须看 outcome。 |
+| chat_inflight、chat_duration_seconds | 处理中的 chat 数、按 mode 统计的总时长直方图，含鉴权、拒绝和清理。 |
+| chat_ttft_seconds、chat_stage_seconds | 首个非空 SSE 内容成功 Flush 的时间，未发内容不计。阶段直方图按 stage 区分 quota_reserve、budget_reserve、budget_finish。 |
+| chat_tokens_total、billing_results_total | 已校验上游用量，按 direction 分 input、output。账本 result 分 denied、acknowledged、unknown，确认写入也可能是 Pending。 |
+| billing_snapshot_up、billing_spent_microunits、billing_held_microunits | 抓取时执行一次限时 250 ms 的账户只读聚合。失败仅报 up=0 并省略本次金额。金额来自 PG，按集群读取一次，禁止跨副本累加。 |
+| quota_cleanup_errors_total、log_dropped_total | Redis 清理未确认次数、访问日志丢弃或写入失败次数。 |
+
+异常定位先看 `sum by (outcome) (rate(agentflow_chat_requests_total[5m]))`。429 核对租户配额，503 按 quota_unavailable、model_unavailable、billing_unavailable 区分处理。结合时钟水位、清理错误、各阶段耗时、冻结额和请求 ID 验证原因。未知结果遵循 AF-07 人工对账约束。指标为进程内统计和独立时刻快照，不能依此执行自动退款或策略变更。
