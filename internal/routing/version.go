@@ -53,3 +53,12 @@ func (p *Pool) Apply(version int64, weights map[string]int) error {
 	return nil
 }
 func (p *Pool) acquire(now time.Time, exclude int) *lease { return p.selectLease(now, exclude, nil) }
+
+// Caller holds the pool lock. Health transitions invalidate every live
+// schedule's credit for this endpoint, regardless of the reporting lease.
+func (p *Pool) resetCredits(i int) {
+	p.current.credits[i] = 0
+	if p.previous != nil {
+		p.previous.credits[i] = 0
+	}
+}

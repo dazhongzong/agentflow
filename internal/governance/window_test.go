@@ -15,7 +15,7 @@ func TestAttributionGuards(t *testing.T) {
 	e := Evidence{ID: "sample", Version: 1}
 	for i := range e.Windows {
 		w := &e.Windows[i]
-		w.End = now
+		w.End = now.Add(time.Duration(i-1) * time.Minute)
 		w.Requests = 300
 		w.A.Success = 200
 		w.B.Success = 100

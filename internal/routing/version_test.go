@@ -65,3 +65,20 @@ func TestRetryPinsVersion(t *testing.T) {
 		t.Fatalf("%+v", trace)
 	}
 }
+
+func TestOldBreakerResetsBothSchedules(t *testing.T) {
+	p := pool(t, Weighted, endpoint("a", 2, 8), endpoint("b", 1, 8))
+	old := p.pin()
+	defer p.unpin(old)
+	now := time.Now()
+	l := p.selectLease(now, -1, old)
+	if p.Apply(2, map[string]int{"a": 3, "b": 1}) != nil {
+		t.Fatal("apply")
+	}
+	p.current.credits[0] = 3
+	p.states[0].failures = failureThreshold - 1
+	l.release(failure, now)
+	if old.credits[0] != 0 || p.current.credits[0] != 0 || !p.Snapshot().Instances[0].Open {
+		t.Fatal("stale credit")
+	}
+}

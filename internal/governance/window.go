@@ -147,8 +147,14 @@ func (r *Recorder) read() Evidence {
 	return e
 }
 
+func fresh(e Evidence, now time.Time) bool {
+	gap := e.Windows[1].End.Sub(e.Windows[0].End)
+	age := now.Sub(e.Windows[1].End)
+	return e.ID != "" && gap >= time.Minute && gap <= 63*time.Second && age >= 0 && age <= 5*time.Minute && !e.Windows[0].Invalid && !e.Windows[1].Invalid
+}
+
 func safe(s routing.Snapshot, e Evidence, a, b int, now time.Time) bool {
-	if s.Strategy != routing.Weighted || s.Draining != 0 || len(s.Instances) != 2 || e.Version != s.Version || e.ID == "" || a < 1 || b < 1 || a > 1000 || b > 1000 {
+	if !fresh(e, now) || s.Strategy != routing.Weighted || s.Draining != 0 || len(s.Instances) != 2 || e.Version != s.Version || e.ID == "" || a < 1 || b < 1 || a > 1000 || b > 1000 {
 		return false
 	}
 	x, y := s.Instances[0], s.Instances[1]
@@ -166,7 +172,7 @@ func safe(s routing.Snapshot, e Evidence, a, b int, now time.Time) bool {
 		if delta > 0 {
 			slow, fast, capacity, weight = w.B, w.A, x.Capacity, a
 		}
-		if fast.Attempts == 0 || fast.First.P95() == 201 || w.Invalid || w.End.After(now) || now.Sub(w.End) > 5*time.Minute || slow.Success < 100 || fast.Success < 100 || w.Errors != 0 || slow.First.P95()-fast.First.P95() < 51 || fast.Peak*4 >= capacity*3 {
+		if fast.Attempts == 0 || fast.First.P95() == 201 || w.Invalid || w.End.After(now) || slow.Success < 100 || fast.Success < 100 || w.Errors != 0 || slow.First.P95()-fast.First.P95() < 51 || fast.Peak*4 >= capacity*3 {
 			return false
 		}
 		predicted := float64(w.Requests*weight) / float64(a+b) * fast.HeldMS / float64(fast.Attempts) / 60000
@@ -181,11 +187,14 @@ func verify(before, after Evidence) string {
 	result := "improved"
 	for i, w := range after.Windows {
 		b := before.Windows[i]
-		if w.Invalid || b.Invalid || w.Requests*10 < b.Requests*9 || w.Requests*10 > b.Requests*11 || w.Total.P95() == 201 || b.Total.P95() == 201 || w.A.Success < 100 || w.B.Success < 100 || b.TTFTCount == 0 || w.TTFTCount == 0 || w.Requests == 0 || b.Requests == 0 {
+		if w.A.Primary+w.B.Primary != w.Requests || b.A.Primary+b.B.Primary != b.Requests || w.TTFTCount == 0 || b.TTFTCount == 0 || w.Requests == 0 || b.Requests == 0 || w.Invalid || b.Invalid || w.Requests*10 < b.Requests*9 || w.Requests*10 > b.Requests*11 || w.Total.P95() == 201 || b.Total.P95() == 201 || w.A.Success < 100 || w.B.Success < 100 || b.TTFTCount == 0 || w.TTFTCount == 0 || w.Requests == 0 || b.Requests == 0 {
 			return "insufficient"
 		}
 		if float64(w.Errors)/float64(w.Requests) > float64(b.Errors)/float64(b.Requests)+.01 || w.Total.P95()*5 > b.Total.P95()*6 {
 			return "degraded"
+		}
+		if absRatio := float64(w.TTFTCount)/float64(w.Requests) - float64(b.TTFTCount)/float64(b.Requests); absRatio > .05 || absRatio < -0.05 {
+			return "insufficient"
 		}
 		if w.TTFTMS/float64(w.TTFTCount) > b.TTFTMS/float64(b.TTFTCount)-10 {
 			result = "no_gain"

@@ -159,7 +159,7 @@ func (l *lease) release(result outcome, now time.Time) {
 			if wasTrial || s.failures >= failureThreshold {
 				s.openUntil = now.Add(cooldown)
 				s.generation++
-				l.schedule.credits[l.index] = 0
+				p.resetCredits(l.index)
 			}
 		}
 	})
@@ -211,6 +211,6 @@ func (p *Pool) recordHealth(i int, generation uint64, healthy bool) {
 	if s.unhealthy == healthy {
 		s.unhealthy = !healthy
 		s.generation++
-		p.current.credits[i] = 0
+		p.resetCredits(i)
 	}
 }

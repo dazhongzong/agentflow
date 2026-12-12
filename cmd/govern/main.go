@@ -82,7 +82,7 @@ func run(args []string) error {
 			return governance.Denied
 		}
 		c := r.Change
-		fmt.Printf("shared mock pool, all tenants. current %+v, change %s base %d -> a=%d b=%d rollback=%t expiry=%s\n", r.Route, c.ID, c.Base, c.A, c.B, c.Rollback, c.Expires)
+		fmt.Printf("shared mock pool, all tenants. current %+v, change %s base %d -> a=%d b=%d rollback=%t recovery=%t expiry=%s\n", r.Route, c.ID, c.Base, c.A, c.B, c.Rollback, c.Recovery, c.Expires)
 		if action != "get_change" {
 			fmt.Printf("proposer grant %s, target v%d, evidence %s (latest %s)\n", c.ProposerGrant, r.Target, c.Evidence.ID, r.Evidence.ID)
 			for _, w := range c.Evidence.Windows {

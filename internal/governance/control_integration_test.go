@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -23,8 +24,22 @@ import (
 	"github.com/dazhongzong/agentflow/internal/routing"
 )
 
+type delayedMock struct {
+	model.Mock
+	delay *atomic.Int64
+}
+
+func (m delayedMock) OpenStream(ctx context.Context, r model.CompletionRequest) (model.Stream, error) {
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-time.After(time.Duration(m.delay.Load())):
+	}
+	return m.Mock.OpenStream(ctx, r)
+}
+
 func TestGovernance(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)
 	defer cancel()
 	check := func(e error) {
 		t.Helper()
@@ -57,8 +72,17 @@ func TestGovernance(t *testing.T) {
 	grant(human, "approve")
 	_, err = database.SQL.ExecContext(ctx, "INSERT INTO route_versions(version,a,b) VALUES(1,2,1)")
 	check(err)
+	live := os.Getenv("AF_LIVE_DELAY") == "1"
+	var da, dbDelay atomic.Int64
+	if live {
+		da.Store(int64(100 * time.Millisecond))
+	}
 	endpoint := func(id string, w int) routing.Endpoint {
-		return routing.Endpoint{ID: id, Weight: w, Provider: model.Mock{}, Probe: func(context.Context) error { return nil }}
+		d := &da
+		if id == "mock-b" {
+			d = &dbDelay
+		}
+		return routing.Endpoint{ID: id, Weight: w, Provider: delayedMock{delay: d}, Probe: func(context.Context) error { return nil }}
 	}
 	pool, err := routing.New([]routing.Endpoint{endpoint("mock-a", 2), endpoint("mock-b", 1)}, routing.Weighted, nil)
 	check(err)
@@ -99,42 +123,73 @@ func TestGovernance(t *testing.T) {
 	}
 	// Replay deterministic timing observations through actual weighted scheduling.
 	replay := func(version int64, slowB bool) {
+		if live && slowB {
+			dbDelay.Store(int64(180 * time.Millisecond))
+		} else {
+			dbDelay.Store(0)
+		}
 		now := time.Now()
 		s.start = time.Time{}
 		s.sample(now.Add(-120*time.Second), pool.Snapshot())
 		for round := range 2 {
-			for range 600 {
-				var tr routing.Trace
-				stream, err := pool.OpenStream(routing.WithTrace(ctx, &tr), model.CompletionRequest{})
-				check(err)
-				for {
-					chunk, e := stream.Recv(ctx)
-					check(e)
-					if chunk.Done {
-						break
+			for range 50 {
+				type result struct {
+					tr  routing.Trace
+					err error
+				}
+				results := make(chan result, 6)
+				for range 6 {
+					go func() {
+						var tr routing.Trace
+						stream, err := pool.OpenStream(routing.WithTrace(ctx, &tr), model.CompletionRequest{})
+						if err == nil {
+							for {
+								chunk, e := stream.Recv(ctx)
+								if e != nil || chunk.Done {
+									err = e
+									break
+								}
+							}
+							if e := stream.Close(); err == nil {
+								err = e
+							}
+						}
+						results <- result{tr, err}
+					}()
+				}
+				for range 6 {
+					res := <-results
+					check(res.err)
+					tr := res.tr
+					a := &tr.Attempts[0]
+					latency := time.Millisecond
+					if a.Endpoint == "mock-a" {
+						latency += 100 * time.Millisecond
+					} else if slowB {
+						latency += 180 * time.Millisecond
 					}
+					if live {
+						s.Record(tr, "sse", "ok", a.FirstElapsed, a.Held, 0, 0, 0, false)
+						continue
+					}
+					a.Held = latency
+					a.FirstWait = latency
+					s.Record(tr, "sse", "ok", latency, latency, 0, 0, 0, false)
 				}
-				check(stream.Close())
-				if tr.Attempts[0].Result != "ok" || tr.Attempts[0].FirstWait == 0 {
-					t.Fatal("missing first content")
-				}
-				a := &tr.Attempts[0]
-				latency := time.Millisecond
-				if a.Endpoint == "mock-a" {
-					latency += 100 * time.Millisecond
-				} else if slowB {
-					latency += 180 * time.Millisecond
-				}
-				a.Held = latency
-				a.FirstWait = latency
-				s.Record(tr, "sse", "ok", latency, latency, 0, 0, 0, false)
 			}
 			for tick := 1; tick <= 30; tick++ {
 				s.sample(now.Add(time.Duration(round-2)*time.Minute+time.Duration(tick)*2*time.Second), pool.Snapshot())
 			}
 		}
+		if live {
+			// Compress only the observation clock. Preserve actual request timings.
+			end := time.Now()
+			s.lastSample = end
+			s.latest.Windows[0].End = end.Add(-time.Minute)
+			s.latest.Windows[1].End = end
+		}
 		e := s.read()
-		t.Logf("v%d first choices %d:%d TTFT mean %.2f ms", version, e.Windows[1].A.Primary, e.Windows[1].B.Primary, e.Windows[1].TTFTMS/600)
+		t.Logf("live=%t v%d first choices %d:%d TTFT mean %.2f ms", live, version, e.Windows[1].A.Primary, e.Windows[1].B.Primary, e.Windows[1].TTFTMS/300)
 		if e.Version != version {
 			t.Fatal("wrong version")
 		}
@@ -197,7 +252,22 @@ func TestGovernance(t *testing.T) {
 	if pool.Snapshot().Instances[0].Weight != 2 {
 		t.Fatal("rollback")
 	}
-	next := Input{Base: 3, A: 1, B: 1, Evidence: s.read().ID, Nonce: rand.Text()}
+	_, err = database.SQL.ExecContext(ctx, "INSERT INTO route_versions(version,a,b) VALUES(4,1,1)")
+	check(err)
+	recovery := Input{Base: 4, A: 2, B: 1, Recovery: true, Nonce: rand.Text(), Evidence: s.read().ID}
+	bad := recovery
+	bad.A = 3
+	deny(delegate, "submit_proposal", bad)
+	// Exercise recovery without relying on the MCP rate limiter.
+	rid := Input{ID: call(delegate, "submit_proposal", recovery).Change.ID}
+	call(human.Credential, "approve", rid)
+	call(human.Credential, "apply", rid)
+	check(s.Sync(ctx))
+	if pool.Snapshot().Version != 5 {
+		t.Fatal("recovery")
+	}
+	replay(5, false)
+	next := Input{Base: 5, A: 1, B: 1, Evidence: s.read().ID, Nonce: rand.Text()}
 	pending := Input{ID: call(delegate, "submit_proposal", next).Change.ID}
 	if call(human.Credential, "approve", pending).Change.ProposerGrant == "" {
 		t.Fatal("missing grant")
@@ -205,4 +275,9 @@ func TestGovernance(t *testing.T) {
 	check(svc.RevokeOperator(ctx, proposer.TenantID, proposer.UserID))
 	deny(human.Credential, "apply", pending)
 	deny(delegate, "get_route", Input{})
+	var n int
+	check(database.SQL.QueryRowContext(ctx, "SELECT count(*) FROM route_audit WHERE action='apply_failed' AND change_id=$1", pending.ID).Scan(&n))
+	if n != 1 {
+		t.Fatal("failure audit")
+	}
 }

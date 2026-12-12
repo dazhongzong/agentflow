@@ -4,6 +4,7 @@ package integration
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"github.com/redis/go-redis/v9"
 	"os"
@@ -35,8 +36,9 @@ func TestIsolation(t *testing.T) {
 					_, err = governance.Call(t.Context(), addr, token, "get_route", governance.Input{})
 					check(t, err)
 				}
+				var tx *sql.Tx
 				if scenario == "blocked" {
-					tx, err := f.db.SQL.BeginTx(t.Context(), nil)
+					tx, err = f.db.SQL.BeginTx(t.Context(), nil)
 					check(t, err)
 					defer tx.Rollback()
 					_, err = tx.ExecContext(t.Context(), "LOCK TABLE route_versions IN ACCESS EXCLUSIVE MODE")
@@ -84,7 +86,7 @@ func TestIsolation(t *testing.T) {
 				start := time.Now()
 				var group sync.WaitGroup
 				slots := make(chan struct{}, 8)
-				var results [48]sample
+				var results [320]sample
 				missed := 0
 				for i := range results {
 					time.Sleep(time.Until(start.Add(time.Duration(i) * 25 * time.Millisecond)))
@@ -111,6 +113,24 @@ func TestIsolation(t *testing.T) {
 				f.expect(t, "GET", "/readyz", "", "", 200)
 				cancel()
 				readers.Wait()
+				if scenario != "off" {
+					if scenario == "blocked" {
+						check(t, tx.Rollback())
+					}
+					var r governance.Reply
+					for range 40 {
+						r, err = governance.Call(t.Context(), addr, token, "get_route", governance.Input{})
+						if err == nil {
+							break
+						}
+						time.Sleep(100 * time.Millisecond)
+					}
+					check(t, err)
+					t.Logf("polls=%d failed=%d", r.Polls, r.FailedPolls)
+					if r.Polls < 3 || (scenario == "blocked" && r.FailedPolls < 2) || (scenario == "normal" && r.FailedPolls != 0) {
+						t.Error("unexpected polling")
+					}
+				}
 				drift := <-readings
 				t.Logf("Redis max rewind=%d ms watermark lead=%d ms", drift[0], drift[1])
 				if drift[0] > 0 || drift[1] > 0 {
@@ -132,7 +152,7 @@ func TestIsolation(t *testing.T) {
 					}
 				}
 				t.Logf("%s ok=%v missed=%d errors=%v ok/s=%.2f ms=%s ttft=%s cpu=%.2f rss=%.1f waits=%.0f logs_lost=%.0f control_denials=%d", scenario, counts, missed, failures, float64(len(total))/elapsed.Seconds(), percentiles(total), percentiles(ttft), after["process_cpu_seconds_total"]-before["process_cpu_seconds_total"], after["process_resident_memory_bytes"]/(1<<20), after["go_sql_wait_count_total"]-before["go_sql_wait_count_total"], after["agentflow_log_dropped_total"]-before["agentflow_log_dropped_total"], rejected.Load())
-				if len(failures) > 0 || missed > 0 || counts[0] != 24 || counts[1] != 24 {
+				if len(failures) > 0 || missed > 0 || counts[0] != 160 || counts[1] != 160 {
 					t.Error("incomplete load")
 				}
 				f.verifyTenant(t, counts[0], 0)

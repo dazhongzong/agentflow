@@ -7,9 +7,12 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"log/slog"
+	"math"
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/dazhongzong/agentflow/internal/auth"
@@ -19,6 +22,7 @@ import (
 var Denied = errors.New("governance request denied or stale")
 
 type Input struct {
+	Recovery bool   `json:"Recovery,omitempty"`
 	Base     int64  `json:"Base,omitempty"`
 	A        int    `json:"A,omitempty"`
 	B        int    `json:"B,omitempty"`
@@ -28,6 +32,7 @@ type Input struct {
 	Rollback bool   `json:"Rollback,omitempty"`
 }
 type Change struct {
+	Recovery                     bool
 	ProposerGrant                string `json:",omitempty"`
 	ID                           string
 	Base, Applied                int64
@@ -38,20 +43,22 @@ type Change struct {
 	Verification                 json.RawMessage
 }
 type Reply struct {
-	Target   int64
-	Route    routing.Snapshot
-	Evidence Evidence
-	Allowed  bool
-	Reason   string
-	ShareA   float64
-	Change   *Change
+	Polls, FailedPolls int
+	Target             int64
+	Route              routing.Snapshot
+	Evidence           Evidence
+	Allowed            bool
+	Reason             string
+	ShareA             float64
+	Change             *Change
 }
 type Service struct {
 	DB   *sql.DB
 	Pool *routing.Pool
 	Recorder
-	write     sync.Mutex
-	watermark time.Time
+	write              sync.Mutex
+	watermark          time.Time
+	polls, failedPolls atomic.Int64
 }
 
 func (s *Service) Sync(ctx context.Context) error {
@@ -84,9 +91,11 @@ func (s *Service) Run(ctx context.Context) {
 		case <-tick.C:
 			call, cancel := context.WithTimeout(ctx, time.Second)
 			err := s.Sync(call)
+			s.polls.Add(1)
 			cancel()
 			snap := s.Pool.Snapshot()
 			if err != nil {
+				s.failedPolls.Add(1)
 				s.dropped.Store(true)
 			}
 			s.sample(time.Now(), snap)
@@ -131,7 +140,7 @@ func identify(ctx context.Context, tx *sql.Tx, token string) (actor, error) {
 
 var nonce = regexp.MustCompile("^[A-Za-z0-9_-]{8,64}$")
 
-func (s *Service) Do(ctx context.Context, token, action string, in Input) (Reply, error) {
+func (s *Service) Do(ctx context.Context, token, action string, in Input) (reply Reply, failure error) {
 	if !s.write.TryLock() {
 		return Reply{}, Denied
 	}
@@ -145,7 +154,25 @@ func (s *Service) Do(ctx context.Context, token, action string, in Input) (Reply
 	if err != nil {
 		return Reply{}, Denied
 	}
-	r := Reply{Route: s.Pool.Snapshot(), Evidence: s.read()}
+	defer func() {
+		if failure == nil {
+			return
+		}
+		switch action {
+		case "submit_proposal", "approve", "reject", "apply", "verify":
+			tx.Rollback()
+			audit, cancel := context.WithTimeout(context.WithoutCancel(ctx), 500*time.Millisecond)
+			defer cancel()
+			var id any
+			if auth.ValidID(in.ID) {
+				id = in.ID
+			}
+			if _, e := s.DB.ExecContext(audit, "INSERT INTO route_audit(actor,action,change_id) VALUES($1,$2,(SELECT id FROM route_changes WHERE id=$3))", who.ID, action+"_failed", id); e != nil {
+				slog.Error("route failure audit unavailable", "action", action)
+			}
+		}
+	}()
+	r := Reply{Polls: int(s.polls.Load()), FailedPolls: int(s.failedPolls.Load()), Route: s.Pool.Snapshot(), Evidence: s.read()}
 	var now time.Time
 	if tx.QueryRowContext(ctx, "SELECT max(version),clock_timestamp() FROM route_versions").Scan(&r.Target, &now) != nil || r.Target == 0 {
 		return Reply{}, Denied
@@ -155,7 +182,12 @@ func (s *Service) Do(ctx context.Context, token, action string, in Input) (Reply
 	}
 	s.watermark = now
 	current := r.Target == r.Route.Version && r.Route.Draining == 0
-	eligible := func(base int64, a, b int, e Evidence, rollback bool) bool {
+	eligible := func(base int64, a, b int, e Evidence, rollback, recovery bool) bool {
+		if recovery {
+			// Only restore the exact still-serving version, never arbitrary weights.
+			x := r.Route
+			return !rollback && base == r.Target && base > x.Version && x.Draining == 0 && x.Strategy == routing.Weighted && len(x.Instances) == 2 && x.Instances[0].Weight == a && x.Instances[1].Weight == b
+		}
 		if !current || base != r.Target {
 			return false
 		}
@@ -164,7 +196,7 @@ func (s *Service) Do(ctx context.Context, token, action string, in Input) (Reply
 			return r.Route.Strategy == routing.Weighted && tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM route_versions WHERE version=$1 AND a=$2 AND b=$3)", base-1, a, b).Scan(&ok) == nil && ok
 		}
 		var pending bool
-		if tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM route_changes WHERE applied=$1 AND NOT rollback AND coalesce(verification->>'Result','')!='improved')", base).Scan(&pending) != nil || pending {
+		if tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM route_changes WHERE applied=$1 AND NOT recovery AND NOT rollback AND coalesce(verification->>'Result','')!='improved')", base).Scan(&pending) != nil || pending {
 			return false
 		}
 		return e.ID == r.Evidence.ID && safe(r.Route, e, a, b, now)
@@ -175,7 +207,7 @@ func (s *Service) Do(ctx context.Context, token, action string, in Input) (Reply
 	case "get_route", "compare_instances":
 		return r, nil
 	case "evaluate_weights", "submit_proposal":
-		r.Allowed = in.Evidence == r.Evidence.ID && eligible(in.Base, in.A, in.B, r.Evidence, in.Rollback)
+		r.Allowed = in.Evidence == r.Evidence.ID && eligible(in.Base, in.A, in.B, r.Evidence, in.Rollback, in.Recovery)
 		switch {
 		case in.Base != r.Target || !current:
 			r.Reason = "version_conflict"
@@ -205,8 +237,8 @@ func (s *Service) Do(ctx context.Context, token, action string, in Input) (Reply
 			if err != nil {
 				return Reply{}, Denied
 			}
-			err = tx.QueryRowContext(ctx, `INSERT INTO route_changes(proposer,nonce,base,a,b,rollback,evidence,expires)
- VALUES($1,$2,$3,$4,$5,$6,$7,clock_timestamp()+interval '5 minutes') RETURNING id`, who.ID, in.Nonce, in.Base, in.A, in.B, in.Rollback, raw).Scan(&in.ID)
+			err = tx.QueryRowContext(ctx, `INSERT INTO route_changes(proposer,nonce,base,a,b,rollback,evidence,expires,recovery)
+ VALUES($1,$2,$3,$4,$5,$6,$7,clock_timestamp()+interval '5 minutes',$8) RETURNING id`, who.ID, in.Nonce, in.Base, in.A, in.B, in.Rollback, raw, in.Recovery).Scan(&in.ID)
 			if err != nil {
 				return Reply{}, Denied
 			}
@@ -224,10 +256,10 @@ func (s *Service) Do(ctx context.Context, token, action string, in Input) (Reply
 	var raw, verified []byte
 	var owner, approval string
 	var active bool
-	err = tx.QueryRowContext(ctx, `SELECT c.id,c.base,c.a,c.b,c.rollback,c.evidence,c.expires,c.rejected,coalesce(c.applied,0),coalesce(c.approver::text,''),c.proposer,o.user_id,
+	err = tx.QueryRowContext(ctx, `SELECT c.id,c.base,c.a,c.b,c.recovery,c.rollback,c.evidence,c.expires,c.rejected,coalesce(c.applied,0),coalesce(c.approver::text,''),c.proposer,o.user_id,
  NOT g.revoked AND o.revoked_at IS NULL AND least(g.expires,o.expires_at)>clock_timestamp(),c.verification
  FROM route_changes c JOIN route_grants g ON g.id=c.proposer JOIN operator_credentials o ON o.id=g.credential
- WHERE c.id=$1 FOR UPDATE OF c,g,o`, in.ID).Scan(&change.ID, &change.Base, &change.A, &change.B, &change.Rollback, &raw, &change.Expires, &change.Rejected, &change.Applied, &approval, &proposer, &owner, &active, &verified)
+ WHERE c.id=$1 FOR UPDATE OF c,g,o`, in.ID).Scan(&change.ID, &change.Base, &change.A, &change.B, &change.Recovery, &change.Rollback, &raw, &change.Expires, &change.Rejected, &change.Applied, &approval, &proposer, &owner, &active, &verified)
 	if err != nil || json.Unmarshal(raw, &change.Evidence) != nil {
 		return Reply{}, Denied
 	}
@@ -237,7 +269,7 @@ func (s *Service) Do(ctx context.Context, token, action string, in Input) (Reply
 	change.Verification = verified
 	change.Approved = approval != "" && !change.Rejected
 	r.Change = &change
-	if action == "submit_proposal" && (proposer != who.ID || change.Base != in.Base || change.A != in.A || change.B != in.B || change.Rollback != in.Rollback || change.Evidence.ID != in.Evidence) {
+	if action == "submit_proposal" && (proposer != who.ID || change.Base != in.Base || change.A != in.A || change.B != in.B || change.Recovery != in.Recovery || change.Rollback != in.Rollback || change.Evidence.ID != in.Evidence) {
 		return Reply{}, Denied
 	}
 	if action == "get_change" || action == "submit_proposal" {
@@ -250,10 +282,15 @@ func (s *Service) Do(ctx context.Context, token, action string, in Input) (Reply
 		return r, nil
 	}
 	if action == "verify" {
-		if change.Applied == 0 || change.Applied != r.Target || !current || r.Evidence.Version != change.Applied || len(change.Verification) > 0 {
+		if !fresh(r.Evidence, now) || !r.Evidence.Windows[1].End.After(change.Evidence.Windows[1].End) || change.Applied == 0 || change.Applied != r.Target || !current || r.Evidence.Version != change.Applied || len(change.Verification) > 0 {
 			return Reply{}, Denied
 		}
 		report := verify(change.Evidence, r.Evidence)
+		for _, w := range r.Evidence.Windows {
+			if w.Requests == 0 || math.Abs(float64(w.A.Primary)/float64(w.Requests)-float64(change.A)/float64(change.A+change.B)) > .05 {
+				return Reply{}, Denied
+			}
+		}
 		if report == "insufficient" {
 			return Reply{}, Denied
 		}
@@ -275,7 +312,7 @@ func (s *Service) Do(ctx context.Context, token, action string, in Input) (Reply
 		}
 		r.Route = s.Pool.Snapshot()
 		r.Evidence = s.read()
-		if action != "reject" && !eligible(change.Base, change.A, change.B, change.Evidence, change.Rollback) {
+		if action != "reject" && !eligible(change.Base, change.A, change.B, change.Evidence, change.Rollback, change.Recovery) {
 			return Reply{}, Denied
 		}
 		switch action {

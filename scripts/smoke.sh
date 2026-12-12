@@ -89,12 +89,12 @@ unset AF_GOVERNANCE AF_TEST_LOAD AF_METRICS_TOKEN AF_MOCK_TENANTS AF_MOCK_ROUTIN
 unset AF_QUOTA_RPM AF_QUOTA_TPM AF_QUOTA_INFLIGHT AF_MOCK_ENDPOINT_CAPACITY
 governance_test() {
     go build -o bin/agentflow-mcp ./cmd/mcp
-    AF_TEST_MCP="$(realpath bin/agentflow-mcp)" go test -race -tags=integration -count=1 -timeout=45s -v ./internal/governance
+    AF_TEST_MCP="$(realpath bin/agentflow-mcp)" go test -race -tags=integration -count=1 -timeout=130s -v ./internal/governance
 }
 if [[ "$mode" == isolation ]]; then
     "$3" up
     psql -d agentflow -c 'INSERT INTO route_versions(version,a,b) VALUES(1,2,1)'
-    AF_TEST_ISOLATION=1 go test -tags=integration -run '^TestIsolation$' -count=1 -timeout=100s -v ./tests/integration
+    AF_TEST_ISOLATION=1 go test -tags=integration -run '^TestIsolation$' -count=1 -timeout=155s -v ./tests/integration
     exit 0
 fi
 if [[ "$mode" == governance ]]; then
@@ -115,6 +115,8 @@ if [[ "$mode" == integration ]]; then
     "${compose[@]}" stop redis
 
     "$3" up
+    test "$( "$3" version)" = "migration version 4"
+    "$3" down
     test "$( "$3" version)" = "migration version 3"
     "$3" down
     test "$( "$3" version)" = 'migration version 2'
