@@ -44,3 +44,20 @@ func TestAttributionGuards(t *testing.T) {
 		})
 	}
 }
+
+func TestEvidenceContinuity(t *testing.T) {
+	now := time.Now()
+	e := Evidence{ID: "sample", Windows: [2]Window{{End: now.Add(-time.Minute)}, {End: now}}}
+	if !fresh(e, now) || fresh(e, now.Add(301*time.Second)) || fresh(e, now.Add(-time.Second)) {
+		t.Fatal("age")
+	}
+	e.Windows[0].End = now.Add(-64 * time.Second)
+	if fresh(e, now) {
+		t.Fatal("gap")
+	}
+	e.Windows[0].End = now.Add(-60 * time.Second)
+	e.Windows[0].Invalid = true
+	if fresh(e, now) {
+		t.Fatal("invalid")
+	}
+}

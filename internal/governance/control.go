@@ -109,6 +109,10 @@ func Enroll(ctx context.Context, db *sql.DB, credential, capability string) (str
 	if !auth.ValidID(credential) {
 		return "", "", Denied
 	}
+	recovery := capability == "approve-recovery"
+	if recovery {
+		capability = "approve"
+	}
 	var digest any
 	var token, id string
 	if capability != "approve" {
@@ -116,22 +120,25 @@ func Enroll(ctx context.Context, db *sql.DB, credential, capability string) (str
 		d := sha256.Sum256([]byte(token))
 		digest = d[:]
 	}
-	err := db.QueryRowContext(ctx, `INSERT INTO route_grants(credential,capability,delegation,expires)
- SELECT id,$2,$3,least(expires_at,clock_timestamp()+interval '30 minutes') FROM operator_credentials
- WHERE user_id=$1 AND revoked_at IS NULL AND expires_at>clock_timestamp() RETURNING id`, credential, capability, digest).Scan(&id)
+	err := db.QueryRowContext(ctx, `INSERT INTO route_grants(credential,capability,delegation,can_recover,expires)
+ SELECT id,$2,$3,$4,least(expires_at,clock_timestamp()+interval '30 minutes') FROM operator_credentials
+ WHERE user_id=$1 AND revoked_at IS NULL AND expires_at>clock_timestamp() RETURNING id`, credential, capability, digest, recovery).Scan(&id)
 	return id, token, err
 }
 
-type actor struct{ ID, User, Role string }
+type actor struct {
+	ID, User, Role string
+	Recovery       bool
+}
 
 func identify(ctx context.Context, tx *sql.Tx, token string) (actor, error) {
 	var who actor
 	d := sha256.Sum256([]byte(token))
 	human := strings.HasPrefix(token, "af_op_")
-	err := tx.QueryRowContext(ctx, `SELECT g.id,o.user_id,g.capability FROM route_grants g JOIN operator_credentials o ON o.id=g.credential
+	err := tx.QueryRowContext(ctx, `SELECT g.id,o.user_id,g.capability,g.can_recover FROM route_grants g JOIN operator_credentials o ON o.id=g.credential
  WHERE (($2 AND g.capability='approve' AND o.digest=$1) OR (NOT $2 AND g.delegation=$1))
  AND NOT g.revoked AND o.revoked_at IS NULL AND least(g.expires,o.expires_at)>clock_timestamp()
- ORDER BY g.expires DESC LIMIT 1 FOR UPDATE OF g,o`, d[:], human).Scan(&who.ID, &who.User, &who.Role)
+ ORDER BY g.expires DESC LIMIT 1 FOR UPDATE OF g,o`, d[:], human).Scan(&who.ID, &who.User, &who.Role, &who.Recovery)
 	if err != nil {
 		return actor{}, Denied
 	}
@@ -141,6 +148,14 @@ func identify(ctx context.Context, tx *sql.Tx, token string) (actor, error) {
 var nonce = regexp.MustCompile("^[A-Za-z0-9_-]{8,64}$")
 
 func (s *Service) Do(ctx context.Context, token, action string, in Input) (reply Reply, failure error) {
+	defer func() {
+		if failure != nil {
+			switch action {
+			case "submit_proposal", "approve", "reject", "apply", "verify":
+				slog.Warn("route operation denied or unconfirmed", "action", action)
+			}
+		}
+	}()
 	if !s.write.TryLock() {
 		return Reply{}, Denied
 	}
@@ -193,7 +208,7 @@ func (s *Service) Do(ctx context.Context, token, action string, in Input) (reply
 		}
 		if rollback {
 			var ok bool
-			return r.Route.Strategy == routing.Weighted && tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM route_versions WHERE version=$1 AND a=$2 AND b=$3)", base-1, a, b).Scan(&ok) == nil && ok
+			return r.Route.Strategy == routing.Weighted && tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM route_versions WHERE version=$1 AND a=$2 AND b=$3 AND NOT EXISTS (SELECT 1 FROM route_changes WHERE applied=$1+1 AND recovery))", base-1, a, b).Scan(&ok) == nil && ok
 		}
 		var pending bool
 		if tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM route_changes WHERE applied=$1 AND NOT recovery AND NOT rollback AND coalesce(verification->>'Result','')!='improved')", base).Scan(&pending) != nil || pending {
@@ -209,7 +224,7 @@ func (s *Service) Do(ctx context.Context, token, action string, in Input) (reply
 	case "evaluate_weights", "submit_proposal":
 		r.Allowed = in.Evidence == r.Evidence.ID && eligible(in.Base, in.A, in.B, r.Evidence, in.Rollback, in.Recovery)
 		switch {
-		case in.Base != r.Target || !current:
+		case in.Base != r.Target || (!current && !in.Recovery):
 			r.Reason = "version_conflict"
 		case in.Evidence != r.Evidence.ID:
 			r.Reason = "stale_evidence"
@@ -275,7 +290,7 @@ func (s *Service) Do(ctx context.Context, token, action string, in Input) (reply
 	if action == "get_change" || action == "submit_proposal" {
 		return r, tx.Commit()
 	}
-	if who.Role != "approve" || owner == who.User || change.Rejected {
+	if (change.Recovery && !who.Recovery) || who.Role != "approve" || owner == who.User || change.Rejected {
 		return Reply{}, Denied
 	}
 	if action == "apply" && change.Applied != 0 && approval == who.ID {

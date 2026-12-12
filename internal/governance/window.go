@@ -187,7 +187,7 @@ func verify(before, after Evidence) string {
 	result := "improved"
 	for i, w := range after.Windows {
 		b := before.Windows[i]
-		if w.A.Primary+w.B.Primary != w.Requests || b.A.Primary+b.B.Primary != b.Requests || w.TTFTCount == 0 || b.TTFTCount == 0 || w.Requests == 0 || b.Requests == 0 || w.Invalid || b.Invalid || w.Requests*10 < b.Requests*9 || w.Requests*10 > b.Requests*11 || w.Total.P95() == 201 || b.Total.P95() == 201 || w.A.Success < 100 || w.B.Success < 100 || b.TTFTCount == 0 || w.TTFTCount == 0 || w.Requests == 0 || b.Requests == 0 {
+		if w.A.Primary+w.B.Primary != w.Requests || b.A.Primary+b.B.Primary != b.Requests || w.TTFTCount == 0 || b.TTFTCount == 0 || w.Requests == 0 || b.Requests == 0 || w.Invalid || b.Invalid || w.Requests*10 < b.Requests*9 || w.Requests*10 > b.Requests*11 || w.Total.P95() == 201 || b.Total.P95() == 201 || w.A.Success < 100 || w.B.Success < 100 {
 			return "insufficient"
 		}
 		if float64(w.Errors)/float64(w.Requests) > float64(b.Errors)/float64(b.Requests)+.01 || w.Total.P95()*5 > b.Total.P95()*6 {

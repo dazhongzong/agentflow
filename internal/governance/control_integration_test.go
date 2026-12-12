@@ -260,13 +260,17 @@ func TestGovernance(t *testing.T) {
 	deny(delegate, "submit_proposal", bad)
 	// Exercise recovery without relying on the MCP rate limiter.
 	rid := Input{ID: call(delegate, "submit_proposal", recovery).Change.ID}
-	call(human.Credential, "approve", rid)
-	call(human.Credential, "apply", rid)
+	deny(human.Credential, "approve", rid)
+	recoveryHuman := user()
+	grant(recoveryHuman, "approve-recovery")
+	call(recoveryHuman.Credential, "approve", rid)
+	call(recoveryHuman.Credential, "apply", rid)
 	check(s.Sync(ctx))
 	if pool.Snapshot().Version != 5 {
 		t.Fatal("recovery")
 	}
 	replay(5, false)
+	deny(delegate, "submit_proposal", Input{Base: 5, A: 1, B: 1, Rollback: true, Evidence: s.read().ID, Nonce: rand.Text()})
 	next := Input{Base: 5, A: 1, B: 1, Evidence: s.read().ID, Nonce: rand.Text()}
 	pending := Input{ID: call(delegate, "submit_proposal", next).Change.ID}
 	if call(human.Credential, "approve", pending).Change.ProposerGrant == "" {

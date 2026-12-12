@@ -3,7 +3,7 @@
 Current: AF-09～13 / DRAFT REVIEW
 Last accepted task: AF-08
 
-- [单进程 Mock 治理](docs/GOVERNANCE.md#6-实现与复核草稿) 已实现并进入草稿审查。AF-13 隔离压测未通过，WSL2 复测在关闭与开启治理时均出现 Redis 回拨和 503，最大回拨 8234 ms。实际开销待复核，暂不合并。
+- [单进程 Mock 治理](docs/GOVERNANCE.md#6-实现与复核草稿) 已实现并进入草稿审查。[Ubuntu 隔离验收与实测演示](docs/GOVERNANCE.md#ubuntu-2404-实测) 通过，等待增量审查，暂不合并。WSL2 开关治理均出现 Redis 回拨和 503，最大回拨 8234 ms，根因待查。
 
 - 负责人批准 [AF-08 Gateway Mock MVP](docs/tasks/AF-08.md) 最终验收。真实 Provider 验证暂缓，兼容范围、usage 语义与实际费用未测。
 - [PR #14](https://github.com/dazhongzong/agentflow/pull/14) 已审查提交 `3e47f337bb409b2093f0e992d56285203084816d` 的 [CI #48918569619](https://github.com/dazhongzong/agentflow/actions/runs/48918569619) 通过。本地 make check、遥测专项竞态与端到端验收通过。

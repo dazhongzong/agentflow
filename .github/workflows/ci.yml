@@ -25,8 +25,3 @@ jobs:
           cache: false
       - run: docker compose version
       - run: make check
-      - name: Temporary PR 16 Linux acceptance
-        if: github.event.pull_request.number == 16 && github.run_attempt == 1
-        run: |
-          make isolation
-          AF_LIVE_DELAY=1 make governance-demo
