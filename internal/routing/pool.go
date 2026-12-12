@@ -37,14 +37,16 @@ type Pool struct {
 	strategy  Strategy
 	logger    *slog.Logger
 
-	mu     sync.Mutex
-	states []endpointState
+	mu                sync.Mutex
+	states            []endpointState
+	current, previous *schedule
 }
 
 type endpointState struct {
-	inflight   int
-	weight     int64
+	inflight int
+
 	unhealthy  bool
+	lastProbe  time.Time
 	failures   int
 	openUntil  time.Time
 	trial      *lease
@@ -67,7 +69,11 @@ func New(endpoints []Endpoint, strategy Strategy, logger *slog.Logger) (*Pool, e
 			e.Capacity = defaultCapacity
 		}
 	}
-	return &Pool{endpoints: config, strategy: strategy, logger: logger, states: make([]endpointState, len(config))}, nil
+	initial := &schedule{version: 1, credits: make([]int64, len(config))}
+	for _, e := range config {
+		initial.weights = append(initial.weights, e.Weight)
+	}
+	return &Pool{current: initial, endpoints: config, strategy: strategy, logger: logger, states: make([]endpointState, len(config))}, nil
 }
 
 type outcome uint8
@@ -82,13 +88,17 @@ type lease struct {
 	pool       *Pool
 	index      int
 	generation uint64
+	schedule   *schedule
 	once       sync.Once
 }
 
-func (p *Pool) acquire(now time.Time, exclude int) *lease {
+func (p *Pool) selectLease(now time.Time, exclude int, v *schedule) *lease {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	if v == nil {
+		v = p.current
+	}
 	best := -1
 	var total int64
 	for i := range p.states {
@@ -102,10 +112,10 @@ func (p *Pool) acquire(now time.Time, exclude int) *lease {
 			}
 			continue
 		}
-		weight := int64(p.endpoints[i].Weight)
+		weight := int64(v.weights[i])
 		total += weight
-		s.weight += weight
-		if best == -1 || s.weight > p.states[best].weight {
+		v.credits[i] += weight
+		if best == -1 || v.credits[i] > v.credits[best] {
 			best = i
 		}
 	}
@@ -113,9 +123,9 @@ func (p *Pool) acquire(now time.Time, exclude int) *lease {
 		return nil
 	}
 	s := &p.states[best]
-	s.weight -= total
+	v.credits[best] -= total
 	s.inflight++
-	l := &lease{pool: p, index: best, generation: s.generation}
+	l := &lease{schedule: v, pool: p, index: best, generation: s.generation}
 	if !s.openUntil.IsZero() {
 		s.trial = l
 	}
@@ -149,7 +159,7 @@ func (l *lease) release(result outcome, now time.Time) {
 			if wasTrial || s.failures >= failureThreshold {
 				s.openUntil = now.Add(cooldown)
 				s.generation++
-				s.weight = 0
+				l.schedule.credits[l.index] = 0
 			}
 		}
 	})
@@ -194,9 +204,13 @@ func (p *Pool) recordHealth(i int, generation uint64, healthy bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	s := &p.states[i]
-	if generation == s.generation && s.unhealthy == healthy {
+	if generation != s.generation {
+		return
+	}
+	s.lastProbe = time.Now()
+	if s.unhealthy == healthy {
 		s.unhealthy = !healthy
 		s.generation++
-		s.weight = 0
+		p.current.credits[i] = 0
 	}
 }

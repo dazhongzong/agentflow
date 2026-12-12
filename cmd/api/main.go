@@ -108,6 +108,7 @@ func run(logger *slog.Logger) (err error) {
 
 	var ready atomic.Bool
 	metrics := httpapi.NewMetrics(database.SQL)
+	metrics.TrackPool(endpoints)
 	access, flush := metrics.AccessLogger(os.Stdout)
 	defer flush()
 	router := httpapi.NewObservedRouter(access, &ready, metrics,

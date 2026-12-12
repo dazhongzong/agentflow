@@ -19,6 +19,8 @@ import (
 // request identifier is ever used as a label.
 type Metrics struct {
 	registry                  *prometheus.Registry
+	attempts                  *prometheus.CounterVec
+	timing                    *prometheus.HistogramVec
 	active                    prometheus.Gauge
 	requests, tokens, billing *prometheus.CounterVec
 	duration, stage           *prometheus.HistogramVec
@@ -30,6 +32,8 @@ func NewMetrics(db *sql.DB) *Metrics {
 	buckets := []float64{.001, .0025, .005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5, 15, 30, 60, 120}
 	m := &Metrics{
 		registry: prometheus.NewRegistry(),
+		attempts: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "agentflow_attempts_total", Help: "Provider attempts per configured instance."}, []string{"endpoint", "mode", "order", "result"}),
+		timing:   prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "agentflow_attempt_seconds", Help: "Provider durations and successful first-content timing.", Buckets: buckets}, []string{"endpoint", "mode", "phase"}),
 		active:   prometheus.NewGauge(prometheus.GaugeOpts{Name: "agentflow_chat_inflight", Help: "Chat handlers including admission and cleanup."}),
 		requests: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "agentflow_chat_requests_total", Help: "Completed chat handlers, including errors after SSE headers."}, []string{"mode", "status", "outcome"}),
 		duration: prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "agentflow_chat_duration_seconds", Help: "Chat handler time through cleanup.", Buckets: buckets}, []string{"mode"}),
@@ -40,7 +44,7 @@ func NewMetrics(db *sql.DB) *Metrics {
 		cleanup:  prometheus.NewCounter(prometheus.CounterOpts{Name: "agentflow_quota_cleanup_errors_total", Help: "Unconfirmed Redis cleanups."}),
 		dropped:  prometheus.NewCounter(prometheus.CounterOpts{Name: "agentflow_log_dropped_total", Help: "Access log lines dropped on backpressure or output error."}),
 	}
-	m.registry.MustRegister(m.active, m.requests, m.duration, m.stage, m.ttft, m.tokens, m.billing, m.cleanup, m.dropped,
+	m.registry.MustRegister(m.attempts, m.timing, m.active, m.requests, m.duration, m.stage, m.ttft, m.tokens, m.billing, m.cleanup, m.dropped,
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}), collectors.NewGoCollector())
 	if db != nil {
 		m.registry.MustRegister(collectors.NewDBStatsCollector(db, "gateway"), newBalances(db))

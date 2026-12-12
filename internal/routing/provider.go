@@ -55,6 +55,17 @@ func (p *Pool) OpenStream(ctx context.Context, req model.CompletionRequest) (mod
 // attempt handles the common selection and retry boundary. An opened stream
 // owns its lease until Close, including while downstream writes are blocked.
 func attempt[T any](ctx context.Context, p *Pool, invoke func(Endpoint) (T, error, bool), finish func(*lease, T) T) (T, error) {
+	trace, _ := ctx.Value(key{}).(*Trace)
+	v := p.pin()
+	if trace != nil {
+		trace.Version = v.version
+	}
+	transferred := false
+	defer func() {
+		if !transferred {
+			p.unpin(v)
+		}
+	}()
 	var zero T
 	exclude := -1
 	var pending *lease
@@ -67,7 +78,7 @@ func attempt[T any](ctx context.Context, p *Pool, invoke func(Endpoint) (T, erro
 		if err := ctx.Err(); err != nil {
 			return zero, err
 		}
-		l := p.acquire(time.Now(), exclude)
+		l := p.selectLease(time.Now(), exclude, v)
 		if l == nil {
 			return zero, ErrUnavailable
 		}
@@ -78,13 +89,32 @@ func attempt[T any](ctx context.Context, p *Pool, invoke func(Endpoint) (T, erro
 		if p.logger != nil {
 			p.logger.DebugContext(ctx, "model endpoint attempt", "endpoint", p.endpoints[l.index].ID, "attempt", number)
 		}
+		started := time.Now()
 		value, err, canRetry := invoke(p.endpoints[l.index])
+		var a *Attempt
+		if trace != nil {
+			trace.Attempts = append(trace.Attempts, Attempt{Endpoint: p.endpoints[l.index].ID, Call: time.Since(started), Result: outcomeName(ctx, err)})
+			a = &trace.Attempts[len(trace.Attempts)-1]
+		}
 		if err == nil {
 			value = finish(l, value)
+			if stream, ok := any(value).(*leasedStream); ok {
+				transferred = true
+				stream.event = a
+				stream.started = started
+				if a != nil {
+					a.Result = "incomplete"
+				}
+			} else if a != nil {
+				a.Held = time.Since(started)
+			}
 			pending = nil
 			return value, nil
 		}
 		l.release(classify(ctx, err), time.Now())
+		if a != nil {
+			a.Held = time.Since(started)
+		}
 		if ctx.Err() != nil {
 			return zero, ctx.Err()
 		}
@@ -113,6 +143,8 @@ func classify(ctx context.Context, err error) outcome {
 }
 
 type leasedStream struct {
+	event    *Attempt
+	started  time.Time
 	upstream model.Stream
 	lease    *lease
 	end      model.StreamEnd
@@ -124,14 +156,26 @@ type leasedStream struct {
 }
 
 func (s *leasedStream) Recv(ctx context.Context) (model.Chunk, error) {
+	start := time.Now()
 	chunk, err := s.upstream.Recv(ctx)
+	elapsed := time.Since(start)
 	if err == nil && !s.end.Accept(chunk) {
 		err = model.ErrInvalidStream
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if a := s.event; a != nil {
+		a.Call += elapsed
+		if err == nil && chunk.Content != "" && a.FirstElapsed == 0 {
+			a.FirstWait = a.Call
+			a.FirstElapsed = time.Since(s.started)
+		}
+		if err != nil || chunk.Done || ctx.Err() != nil {
+			a.Result = outcomeName(ctx, err)
+		}
+	}
 	if err != nil || chunk.Done || ctx.Err() != nil {
-		s.mu.Lock()
 		s.result = classify(ctx, err)
-		s.mu.Unlock()
 	}
 	return chunk, err
 }
@@ -141,8 +185,16 @@ func (s *leasedStream) Close() error {
 		defer func() {
 			s.mu.Lock()
 			result := s.result
+			if a := s.event; a != nil {
+				a.Held = time.Since(s.started)
+				if s.closeErr != nil && a.Result == "ok" {
+					a.Result = "close_error"
+				}
+				s.event = nil
+			}
 			s.mu.Unlock()
 			s.lease.release(result, time.Now())
+			s.lease.pool.unpin(s.lease.schedule)
 		}()
 		s.closeErr = s.upstream.Close()
 	})
