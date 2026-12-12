@@ -1,7 +1,9 @@
 # Project status
 
-Current: AF-09～13 / ACCEPTED
+Current: AF-14 / DRAFT REVIEW
 Last accepted task: AF-13
+
+- [AF-14](docs/tasks/AF-14.md) 账本归因与调权保护已提交 [PR #18](https://github.com/dazhongzong/agentflow/pull/18) 待审。Ubuntu 复核支持热点账户竞争判断，未改账本。AF-15 等待审查后启动。
 
 - [单进程 Mock 治理](docs/GOVERNANCE.md#6-实现与复核草稿) 已通过[PR #16](https://github.com/dazhongzong/agentflow/pull/16) 增量审查，负责人批准验收。[Ubuntu 隔离验收与实测演示](docs/GOVERNANCE.md#ubuntu-2404-实测) 通过。实测使用加速窗口与模拟审批，真实人员及 AI 客户端联调待验。WSL2 开关治理均出现 Redis 回拨和 503，最大回拨 8234 ms，根因待查。
 

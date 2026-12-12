@@ -226,6 +226,19 @@ func TestGovernance(t *testing.T) {
 		deny(human.Credential, "apply", id)
 		_, err := Call(ctx, addr, human.Credential, "approve", id)
 		check(err)
+		if !in.Rollback && !live {
+			// Fill to the receiving endpoint's live boundary after approval.
+			var held []model.Stream
+			for pool.Snapshot().Instances[1].Inflight < 6 {
+				stream, err := pool.OpenStream(ctx, model.CompletionRequest{})
+				check(err)
+				held = append(held, stream)
+			}
+			deny(human.Credential, "apply", id)
+			for _, stream := range held {
+				check(stream.Close())
+			}
+		}
 		_, err = Call(ctx, addr, human.Credential, "apply", id)
 		check(err)
 		call(human.Credential, "apply", id)

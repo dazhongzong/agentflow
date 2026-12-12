@@ -27,6 +27,32 @@ func TestAttributionGuards(t *testing.T) {
 	if !safe(s, e, 1, 1, now) || safe(s, e, 1, 100, now) || safe(s, e, 1, 1, now.Add(6*time.Minute)) {
 		t.Fatal("weight or freshness guard")
 	}
+	for _, n := range []int{5, 6, 8} {
+		s.Instances[1].Inflight = n
+		if safe(s, e, 1, 1, now) != (n < 6) {
+			t.Fatal("live receiver capacity", n)
+		}
+	}
+	s.Instances[1].Inflight = 0
+	for i := range s.Instances {
+		s.Instances[i].HalfOpen = true
+		if safe(s, e, 1, 1, now) {
+			t.Fatal("half-open accepted")
+		}
+		s.Instances[i].HalfOpen = false
+	}
+	reverse := e
+	for i, w := range e.Windows {
+		reverse.Windows[i].A, reverse.Windows[i].B = w.B, w.A
+	}
+	if !safe(s, reverse, 3, 1, now) {
+		t.Fatal("reverse direction")
+	}
+	s.Instances[0].Inflight = 6
+	if safe(s, reverse, 3, 1, now) {
+		t.Fatal("reverse receiver full")
+	}
+	s.Instances[0].Inflight = 0
 	for _, tc := range []struct {
 		name, code string
 		pg, write  time.Duration

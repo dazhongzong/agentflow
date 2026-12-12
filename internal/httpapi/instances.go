@@ -26,7 +26,7 @@ func (i instances) Collect(c chan<- prometheus.Metric) {
 		if !s.LastProbe.IsZero() {
 			probe = float64(s.LastProbe.Unix())
 		}
-		for field, v := range map[string]float64{"capacity": float64(s.Capacity), "inflight": float64(s.Inflight), "weight": float64(s.Weight), "healthy": flag(s.Healthy), "open": flag(s.Open), "trial": flag(s.Trial), "last_probe_seconds": probe, "full": flag(s.Inflight >= s.Capacity)} {
+		for field, v := range map[string]float64{"capacity": float64(s.Capacity), "inflight": float64(s.Inflight), "weight": float64(s.Weight), "healthy": flag(s.Healthy), "open": flag(s.Open), "trial": flag(s.Trial), "half_open": flag(s.HalfOpen), "last_probe_seconds": probe, "full": flag(s.Inflight >= s.Capacity)} {
 			c <- prometheus.MustNewConstMetric(i.desc, prometheus.GaugeValue, v, s.ID, field)
 		}
 	}

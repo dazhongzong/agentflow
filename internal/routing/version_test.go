@@ -96,3 +96,20 @@ func TestProbeInvalidatesBothCredits(t *testing.T) {
 		t.Fatal("probe left stale credits")
 	}
 }
+
+func TestHalfOpenBeforeAndDuringTrial(t *testing.T) {
+	p := pool(t, Weighted, endpoint("a", 1, 8))
+	p.states[0].openUntil = time.Now().Add(-time.Second)
+	snap := func() Instance { return p.Snapshot().Instances[0] }
+	if x := snap(); !x.HalfOpen || x.Trial || x.Open {
+		t.Fatal(x)
+	}
+	l := p.acquire(time.Now(), -1)
+	if x := snap(); l == nil || !x.Trial || !x.HalfOpen {
+		t.Fatal(x)
+	}
+	l.release(success, time.Now())
+	if x := snap(); x.HalfOpen || x.Trial || x.Open {
+		t.Fatal(x)
+	}
+}

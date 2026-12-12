@@ -91,6 +91,11 @@ governance_test() {
     go build -o bin/agentflow-mcp ./cmd/mcp
     AF_TEST_MCP="$(realpath bin/agentflow-mcp)" go test -race -tags=integration -count=1 -timeout=130s -v ./internal/governance
 }
+if [[ "$mode" == attribution ]]; then
+    "$3" up
+    AF_TEST_ATTRIBUTION=1 go test -tags=integration -run "^TestLedgerAttribution$" -count=1 -timeout=135s -v ./internal/billing
+    exit 0
+fi
 if [[ "$mode" == isolation ]]; then
     "$3" up
     psql -d agentflow -c 'INSERT INTO route_versions(version,a,b) VALUES(1,2,1)'
