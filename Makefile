@@ -6,7 +6,7 @@ GOFMT := $(shell go env GOROOT)/bin/gofmt
 API_BINARY := bin/agentflow-api
 MIGRATE_BINARY := bin/agentflow-migrate
 
-.PHONY: fmt fmt-check vet test test-race build build-migrate migrate-up smoke test-db load governance-demo isolation attribution check
+.PHONY: fmt fmt-check vet test test-race build build-migrate migrate-up smoke test-db load governance-demo isolation attribution qwen check
 
 fmt:
 	"$(GOFMT)" -w .
@@ -35,6 +35,9 @@ migrate-up: build-migrate
 
 smoke: build
 	timeout --kill-after=40s 180s bash scripts/smoke.sh smoke "./$(API_BINARY)"
+
+qwen: build build-migrate
+	timeout --kill-after=40s 180s bash scripts/smoke.sh qwen "./$(API_BINARY)" "./$(MIGRATE_BINARY)"
 
 attribution: build build-migrate
 	timeout --kill-after=40s 180s bash scripts/smoke.sh attribution "./$(API_BINARY)" "./$(MIGRATE_BINARY)"

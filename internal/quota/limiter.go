@@ -54,7 +54,13 @@ func keys(tenant string) []string {
 
 // Reserve grants execution at most once per server-generated request ID.
 func (l *Limiter) Reserve(ctx context.Context, tenant, id string) error {
-	result, err := admitScript.Run(ctx, l.client, keys(tenant), id, l.limits.RPM, l.limits.TPM, l.limits.Inflight, MockEstimate).Int()
+	return l.ReserveTokens(ctx, tenant, id, MockEstimate)
+}
+func (l *Limiter) ReserveTokens(ctx context.Context, tenant, id string, estimate int) error {
+	if estimate < 1 || estimate > MaxTokens {
+		return ErrUnavailable
+	}
+	result, err := admitScript.Run(ctx, l.client, keys(tenant), id, l.limits.RPM, l.limits.TPM, l.limits.Inflight, estimate).Int()
 	if err != nil {
 		return ErrUnavailable
 	}

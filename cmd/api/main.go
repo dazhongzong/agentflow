@@ -24,6 +24,7 @@ import (
 	"github.com/dazhongzong/agentflow/internal/platform/db"
 	"github.com/dazhongzong/agentflow/internal/platform/redis"
 	"github.com/dazhongzong/agentflow/internal/quota"
+	"github.com/dazhongzong/agentflow/internal/qwen"
 	"github.com/dazhongzong/agentflow/internal/routing"
 	"github.com/gin-gonic/gin"
 	goredis "github.com/redis/go-redis/v9"
@@ -77,9 +78,22 @@ func run(logger *slog.Logger) (err error) {
 	if err != nil {
 		return fmt.Errorf("initialize Mock routing: %w", err)
 	}
-	models := model.NewRegistry(map[string]model.Binding{
-		model.MockID: {Upstream: "mock-local", Provider: endpoints},
-	}, grants)
+	bindings := map[string]model.Binding{model.MockID: {Upstream: "mock-local", Provider: endpoints}}
+	if tenants := os.Getenv("AF_QWEN_TENANTS"); tenants != "" {
+		provider, err := qwen.New(os.Getenv("AF_QWEN_PYTHON"), os.Getenv("AF_QWEN_DIR"))
+		if err != nil {
+			return err
+		}
+		bindings[model.QwenID] = model.Binding{Upstream: model.QwenID, Provider: provider}
+		for _, id := range strings.Split(tenants, ",") {
+			id = strings.ToLower(strings.TrimSpace(id))
+			if !auth.ValidID(id) {
+				return errors.New("invalid AF_QWEN_TENANTS")
+			}
+			grants[id] = append(grants[id], model.QwenID)
+		}
+	}
+	models := model.NewRegistry(bindings, grants)
 
 	signals, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

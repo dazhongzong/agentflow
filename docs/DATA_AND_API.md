@@ -37,6 +37,8 @@ AF-06 使用 `af:quota:{tenant}:windows` 与 `...:requests` 两个 Hash 保存�
 
 AF-03 的 Mock 逻辑模型为 `mock`，启动时从 `AF_MOCK_TENANTS` 读取可访问租户 UUID 列表，缺省无授权。模型列表与调用共用授权，未知或未授权模型均返回 404。上游模型名只在 Provider 请求中使用。
 
+AF-15 可选模型 `qwen3-0.6b` 由 `AF_QWEN_TENANTS` 独立授权，不参与 Mock 调权。使用本地聊天模板，关闭思考。套模板后输入最多 256 Token，超长在生成前返回 400。输出硬限 32 Token。按上界预留 288 TPM 和 768 模拟微单位，首次预留时绑定不可变费率 `qwen3-local-v1`（输入 2、输出 8）。按输入和新增 Token ID 数结算，包含实际生成的结束标记，独立于 SSE 分片。断流缺乏可信终态时保留预留，不重发。默认 TPM 300，连续调用前检查剩余额度能否覆盖预留。
+
 请求接收 `model`、`messages` 和可选 `stream`（默认 false）。仅流式请求接受 `stream_options.include_usage`。消息仅支持 `system`、`user`、`assistant` 的非空文本，至少一条用户消息。未知字段或不支持的请求返回 400，请求体上限 1 MiB（超限 413），网络读取期限 10 秒（超时 408）。非流式 Provider 调用期限 30 秒（超时 504），客户端取消传递给 Provider。上游错误返回 502。Mock 响应返回固定文本、finish reason 和模拟 usage。
 
 AF-04 的 `stream:true` 返回 HTTP SSE。每个数据事件为 OpenAI `chat.completion.chunk`，包含 role、content 或 finish reason。成功流先输出唯一的 finish reason，再输出 `data: [DONE]`。启用 `include_usage` 时，仅转发 Provider 在 finish 事件中或随后、DONE 之前提供的 usage。Tool Calling 暂不支持。首事件期限 15 秒（含打开 Provider 流），流式总时限 120 秒，单事件写入及 Flush 共用 5 秒期限且不得超过总时限。解析上限为单行 64 KiB（不含换行符）及单事件 256 KiB。客户端断开会取消并关闭上游流。
