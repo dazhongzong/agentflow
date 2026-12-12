@@ -41,6 +41,7 @@ type fixture struct {
 	redis      *redis.Client
 	admin      auth.IssuedOperator
 	key        auth.IssuedKey
+	peer       *fixture
 }
 
 func check(t *testing.T, err error) {
@@ -52,6 +53,9 @@ func check(t *testing.T, err error) {
 
 // Start the real API only against the disposable Compose project created by smoke.sh.
 func start(t *testing.T, inflight int) *fixture {
+	return startWith(t, inflight, "")
+}
+func startWith(t *testing.T, inflight int, scenario string) *fixture {
 	t.Helper()
 	cfg, err := config.Load()
 	check(t, err)
@@ -83,6 +87,15 @@ func start(t *testing.T, inflight int) *fixture {
 	cmd := exec.CommandContext(child, os.Getenv("AF_TEST_BINARY"))
 	cmd.Env = append(os.Environ(), "AF_HTTP_ADDR=127.0.0.1:0", "AF_METRICS_TOKEN="+f.token, "AF_MOCK_TENANTS="+admin.TenantID,
 		"AF_MOCK_ROUTING=weighted", "AF_MOCK_ENDPOINT_CAPACITY=8", "AF_QUOTA_RPM=1000000", "AF_QUOTA_TPM=10000000", fmt.Sprintf("AF_QUOTA_INFLIGHT=%d", inflight))
+	if scenario != "" {
+		other, e := svc.Bootstrap(ctx, strings.ToLower(rand.Text()), rand.Text(), time.Hour)
+		check(t, e)
+		f.peer = &fixture{client: f.client, db: database, redis: cache, admin: other}
+		cmd.Env = append(cmd.Env, "AF_MOCK_TENANTS="+admin.TenantID+","+other.TenantID)
+		if scenario != "off" {
+			cmd.Env = append(cmd.Env, "AF_GOVERNANCE=single-mock")
+		}
+	}
 	cmd.Stdout = log
 	cmd.Stderr = log
 	check(t, cmd.Start())
@@ -118,6 +131,11 @@ func start(t *testing.T, inflight int) *fixture {
 	f.expect(t, "GET", "/readyz", "", "", 200)
 	body := f.expect(t, "POST", "/api/v1/keys?tenant_id="+admin.TenantID, admin.Credential, `{"scopes":["models:read","chat:completions"]}`, 201)
 	check(t, json.Unmarshal(body, &f.key))
+	if f.peer != nil {
+		f.peer.url = f.url
+		body = f.expect(t, "POST", "/api/v1/keys?tenant_id="+f.peer.admin.TenantID, f.peer.admin.Credential, `{"scopes":["chat:completions"]}`, 201)
+		check(t, json.Unmarshal(body, &f.peer.key))
+	}
 	return f
 }
 
@@ -213,6 +231,9 @@ func (f *fixture) verify(t *testing.T, before map[string]float64, success, sse, 
 			t.Errorf("%s delta=%v want=%d", name, got, want)
 		}
 	}
+	f.verifyTenant(t, success, extraRPM)
+}
+func (f *fixture) verifyTenant(t *testing.T, success, extraRPM int) {
 	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 	defer cancel()
 	tenant := f.admin.TenantID

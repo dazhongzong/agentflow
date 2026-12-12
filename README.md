@@ -31,3 +31,7 @@ make build
 - [开发规范](AGENTS.md) · [定位与路线图](docs/ROADMAP.md) · [架构](docs/ARCHITECTURE.md) · [数据与 API](docs/DATA_AND_API.md) · [测试与验收](docs/TESTING.md) · [任务卡](docs/tasks/)。
 
 - [AF-08 Mock 验收与实测](docs/tasks/AF-08.md)提供 `make load`。它在独立 Compose 项目运行真实 HTTP/SSE 和账本一致性检查，不接受外部推理地址。`make check` 包含端到端验收。指标默认关闭，使用方法见[观测契约](docs/DATA_AND_API.md#af-08-mock-观测契约)。
+
+## Mock 流量治理（草稿）
+
+默认关闭。参见[治理方案与演练](docs/GOVERNANCE.md#6-实现与复核草稿)。用 `make governance-demo` 重放审批与回滚，用 `make isolation` 单独复测隔离开销。

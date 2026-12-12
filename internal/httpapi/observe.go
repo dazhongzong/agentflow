@@ -100,6 +100,9 @@ func accessLog(logger *slog.Logger, m *Metrics) gin.HandlerFunc {
 }
 
 func (m *Metrics) record(o *observation, status int, elapsed time.Duration) {
+	if m.OnChat != nil {
+		m.OnChat(o.route, o.mode, o.outcome, o.ttft, elapsed, o.reserve+o.finish, o.admit, o.write, o.quotaFailed)
+	}
 	for i, a := range o.route.Attempts {
 		m.attempts.WithLabelValues(a.Endpoint, o.mode, strconv.Itoa(i+1), a.Result).Inc()
 		observe := func(phase string, d time.Duration) {

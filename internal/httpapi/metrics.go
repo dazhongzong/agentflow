@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"time"
 
+	"github.com/dazhongzong/agentflow/internal/routing"
 	"github.com/gin-gonic/gin"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
@@ -18,6 +19,7 @@ import (
 // Metrics owns a private registry. No tenant, credential, body, raw path or
 // request identifier is ever used as a label.
 type Metrics struct {
+	OnChat                    func(routing.Trace, string, string, time.Duration, time.Duration, time.Duration, time.Duration, time.Duration, bool)
 	registry                  *prometheus.Registry
 	attempts                  *prometheus.CounterVec
 	timing                    *prometheus.HistogramVec
