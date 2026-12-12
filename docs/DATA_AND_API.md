@@ -32,7 +32,7 @@ AF-06 使用 `af:quota:{tenant}:windows` 与 `...:requests` 两个 Hash 保存�
 - `POST /v1/chat/completions` 使用租户 API Key 及模型权限，支持普通 JSON 和 SSE，仅提供约定的 OpenAI 字段子集。
 - 错误使用 HTTP status 及 `{"error":{"message":"…","type":"…","code":"…"}}`，响应头返回请求 ID。错误不泄漏上游密钥或敏感配置。
 
-- 模拟余额不足或账户未开立返回 402 budget_exceeded。PG 异常或预算预留应答未知返回 503 billing_unavailable，预留未确认时不调用 Provider。若 SSE 已提交，结算失败发送脱敏 billing_unavailable 或中止连接，省略 DONE。
+- 模拟余额不足或账户未开立返回 402 insufficient_budget。PG 异常或预算预留应答未知返回 503 billing_unavailable，预留未确认时不调用 Provider。若 SSE 已提交，结算失败发送脱敏 billing_unavailable 或中止连接，省略 DONE。
 - 租户 RPM、TPM 或并发配额超限返回 `429 quota_exceeded`；Redis 异常、重复请求 ID 或预留结果未知返回 `503 quota_unavailable`，且不调用 Provider。所有候选实例不可用或均满载时立即返回 `503 model_unavailable`。AF-05 实例容量在进程内跨租户共享。
 
 AF-03 的 Mock 逻辑模型为 `mock`，启动时从 `AF_MOCK_TENANTS` 读取可访问租户 UUID 列表，缺省无授权。模型列表与调用共用授权，未知或未授权模型均返回 404。上游模型名只在 Provider 请求中使用。

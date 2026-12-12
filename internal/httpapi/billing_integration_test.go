@@ -5,7 +5,9 @@ package httpapi
 import (
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"io"
+	"net/http"
 	"os"
 	"strings"
 	"sync/atomic"
@@ -126,8 +128,12 @@ func TestBillingSSESettlementAndCancellation(t *testing.T) {
 	}
 	f.check(t, res.Header.Get("X-Request-ID"), billing.Settled, 46, 64, 18)
 	noBudget := quotaPost(t, f.ctx, server, quotaRequest)
-	if noBudget.StatusCode != 402 {
-		t.Fatalf("insufficient budget status=%d", noBudget.StatusCode)
+	var budgetError struct {
+		Error struct{ Code string }
+	}
+	if err := json.NewDecoder(noBudget.Body).Decode(&budgetError); err != nil ||
+		noBudget.StatusCode != http.StatusPaymentRequired || budgetError.Error.Code != "insufficient_budget" {
+		t.Fatalf("budget response: status=%d code=%q err=%v", noBudget.StatusCode, budgetError.Error.Code, err)
 	}
 }
 

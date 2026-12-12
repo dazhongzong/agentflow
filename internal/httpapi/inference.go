@@ -137,7 +137,7 @@ func writeInferenceError(c *gin.Context, err error) {
 	case errors.Is(err, gateway.ErrModelNotFound):
 		writeError(c, http.StatusNotFound, "model_not_found", "model not found")
 	case errors.Is(err, billing.ErrBudget):
-		writeError(c, http.StatusPaymentRequired, "budget_exceeded", "insufficient mock budget")
+		writeError(c, http.StatusPaymentRequired, "insufficient_budget", "insufficient mock budget")
 	case errors.Is(err, billing.ErrUnavailable), errors.Is(err, billing.ErrReplay),
 		errors.Is(err, billing.ErrConflict), errors.Is(err, billing.ErrInvalid), errors.Is(err, billing.ErrNotFound):
 		writeError(c, http.StatusServiceUnavailable, "billing_unavailable", "billing unavailable")
