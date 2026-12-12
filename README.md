@@ -1,6 +1,8 @@
 # AgentFlow
 
-基于 Go 的 LLM 网关与 AI 辅助流量治理项目。当前已验收单进程 Mock 链路，真实推理接入见[架构升级提案](docs/UPGRADE.md)。Go module 为 `github.com/dazhongzong/agentflow`，进度见 [STATUS.md](STATUS.md)。
+AgentFlow 是用 Go 构建的 AI 推理流量治理网关，支持多租户、Token 计量、模拟预算和 Mock 治理。[本地 Qwen3-0.6B 接入](https://github.com/dazhongzong/agentflow/pull/19)待负责人验收与合并。
+
+[演示路线](docs/ROADMAP.md)围绕同一模型的慢端点展开，展示 Agent 如何协助人判断是否调权、执行已批准的操作并验证效果。当前进度见 [STATUS](STATUS.md)。
 
 ## 本地启动
 
