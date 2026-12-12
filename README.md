@@ -35,3 +35,13 @@ make build
 ## Mock 流量治理（已验收）
 
 默认关闭。参见[治理方案与演练](docs/GOVERNANCE.md#6-实现与复核草稿)。用 `make governance-demo` 重放审批与回滚，用 `make isolation` 单独复测隔离开销。
+
+## 三分钟导览
+
+先看[已记录的演练结果](docs/GOVERNANCE.md#ubuntu-2404-实测)，再用以下命令复现。需 Go、Docker Compose 与可用的本地容器环境，首次构建与拉取镜像另计。各命令使用临时数据库，不需要模型密钥。
+
+1. `make governance-demo` 演示慢端点降权、拒绝不安全调权、退化回滚与恢复。确定性回放示例为 `v1 first choices 200:100` → `v2 first choices 150:150`。加 `AF_LIVE_DELAY=1` 使用真实定时器。
+2. `make attribution` 比较均匀流量和租户热点下的账本事务。先看 missed 和 lock，再比较 account 与 commit 的时间。详见 [AF-14](docs/tasks/AF-14.md)。
+3. `make load` 独立验证 HTTP/SSE、配额与结算。WSL2 有 Redis 回拨记录，性能比较优先使用稳定 Linux。
+
+当前仅支持已验收的 Mock 范围，安全与部署约束见[契约](docs/DATA_AND_API.md)。仓库尚未授予开源许可证，许可证由负责人另行决定。

@@ -37,10 +37,10 @@ func outcomeName(ctx context.Context, err error) string {
 }
 
 type Instance struct {
-	ID                         string
-	Weight, Capacity, Inflight int
-	LastProbe                  time.Time
-	Healthy, Open, Trial       bool
+	ID                             string
+	Weight, Capacity, Inflight     int
+	LastProbe                      time.Time
+	Healthy, Open, Trial, HalfOpen bool
 }
 type Snapshot struct {
 	Version   int64
@@ -61,7 +61,7 @@ func (p *Pool) Snapshot() Snapshot {
 	now := time.Now()
 	for i, s := range p.states {
 		e := p.endpoints[i]
-		v.Instances[i] = Instance{e.ID, p.current.weights[i], e.Capacity, s.inflight, s.lastProbe, !s.unhealthy, now.Before(s.openUntil), s.trial != nil}
+		v.Instances[i] = Instance{e.ID, p.current.weights[i], e.Capacity, s.inflight, s.lastProbe, !s.unhealthy, now.Before(s.openUntil), s.trial != nil, !s.openUntil.IsZero() && !now.Before(s.openUntil)}
 	}
 	return v
 }

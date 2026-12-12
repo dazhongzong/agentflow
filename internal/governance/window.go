@@ -111,7 +111,7 @@ func (r *Recorder) sample(now time.Time, s routing.Snapshot) {
 		return
 	}
 	for i, x := range s.Instances {
-		if !x.Healthy || x.Open || x.Trial || now.Sub(x.LastProbe) > 12*time.Second {
+		if !x.Healthy || x.Open || x.HalfOpen || x.Trial || now.Sub(x.LastProbe) > 12*time.Second {
 			r.current.Invalid = true
 		}
 		if i == 0 {
@@ -159,11 +159,18 @@ func safe(s routing.Snapshot, e Evidence, a, b int, now time.Time) bool {
 	}
 	x, y := s.Instances[0], s.Instances[1]
 	for _, i := range s.Instances {
-		if !i.Healthy || i.Open || i.Trial || i.LastProbe.After(now) || now.Sub(i.LastProbe) > 12*time.Second {
+		if !i.Healthy || i.Open || i.HalfOpen || i.Trial || i.LastProbe.After(now) || now.Sub(i.LastProbe) > 12*time.Second {
 			return false
 		}
 	}
 	delta := a*y.Weight - b*x.Weight
+	receiver := y
+	if delta > 0 {
+		receiver = x
+	}
+	if receiver.Capacity <= 0 || receiver.Inflight*4 >= receiver.Capacity*3 {
+		return false
+	}
 	if delta == 0 || 5*max(delta, -delta) > (a+b)*(x.Weight+y.Weight) {
 		return false
 	}

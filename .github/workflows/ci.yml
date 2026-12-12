@@ -25,3 +25,8 @@ jobs:
           cache: false
       - run: docker compose version
       - run: make check
+      - name: Temporary AF-14 Linux attribution
+        if: github.head_ref == 'codex/af14-attribution' && github.run_attempt == 1
+        run: |
+          make attribution
+          make load
