@@ -1,0 +1,362 @@
+package governance
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"math"
+	"regexp"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/dazhongzong/agentflow/internal/auth"
+	"github.com/dazhongzong/agentflow/internal/routing"
+)
+
+var Denied = errors.New("governance request denied or stale")
+
+type Input struct {
+	Recovery bool   `json:"Recovery,omitempty"`
+	Base     int64  `json:"Base,omitempty"`
+	A        int    `json:"A,omitempty"`
+	B        int    `json:"B,omitempty"`
+	Evidence string `json:"Evidence,omitempty"`
+	Nonce    string `json:"Nonce,omitempty"`
+	ID       string `json:"ID,omitempty"`
+	Rollback bool   `json:"Rollback,omitempty"`
+}
+type Change struct {
+	Recovery                     bool
+	ProposerGrant                string `json:",omitempty"`
+	ID                           string
+	Base, Applied                int64
+	A, B                         int
+	Approved, Rejected, Rollback bool
+	Expires                      time.Time
+	Evidence                     Evidence
+	Verification                 json.RawMessage
+}
+type Reply struct {
+	Polls, FailedPolls int
+	Target             int64
+	Route              routing.Snapshot
+	Evidence           Evidence
+	Allowed            bool
+	Reason             string
+	ShareA             float64
+	Change             *Change
+}
+type Service struct {
+	DB   *sql.DB
+	Pool *routing.Pool
+	Recorder
+	write              sync.Mutex
+	watermark          time.Time
+	polls, failedPolls atomic.Int64
+}
+
+func (s *Service) Sync(ctx context.Context) error {
+	s.write.Lock()
+	defer s.write.Unlock()
+	var v int64
+	var a, b int
+	if err := s.DB.QueryRowContext(ctx, "SELECT version,a,b FROM route_versions ORDER BY version DESC LIMIT 1").Scan(&v, &a, &b); err != nil {
+		return Denied
+	}
+	cur := s.Pool.Snapshot()
+	if len(cur.Instances) != 2 || cur.Instances[0].ID != "mock-a" || cur.Instances[1].ID != "mock-b" || cur.Version > v {
+		return Denied
+	}
+	if cur.Version == v {
+		if cur.Instances[0].Weight != a || cur.Instances[1].Weight != b {
+			return Denied
+		}
+		return nil
+	}
+	return s.Pool.Apply(v, map[string]int{"mock-a": a, "mock-b": b})
+}
+func (s *Service) Run(ctx context.Context) {
+	tick := time.NewTicker(2 * time.Second)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+			call, cancel := context.WithTimeout(ctx, time.Second)
+			err := s.Sync(call)
+			s.polls.Add(1)
+			cancel()
+			snap := s.Pool.Snapshot()
+			if err != nil {
+				s.failedPolls.Add(1)
+				s.dropped.Store(true)
+			}
+			s.sample(time.Now(), snap)
+		}
+	}
+}
+
+// Enroll runs only from the local database administrator CLI. A grant is
+// bound to one existing personnel credential, never to a tenant role.
+func Enroll(ctx context.Context, db *sql.DB, credential, capability string) (string, string, error) {
+	if !auth.ValidID(credential) {
+		return "", "", Denied
+	}
+	recovery := capability == "approve-recovery"
+	if recovery {
+		capability = "approve"
+	}
+	var digest any
+	var token, id string
+	if capability != "approve" {
+		token = "af_delegate_" + rand.Text() + rand.Text()
+		d := sha256.Sum256([]byte(token))
+		digest = d[:]
+	}
+	err := db.QueryRowContext(ctx, `INSERT INTO route_grants(credential,capability,delegation,can_recover,expires)
+ SELECT id,$2,$3,$4,least(expires_at,clock_timestamp()+interval '30 minutes') FROM operator_credentials
+ WHERE user_id=$1 AND revoked_at IS NULL AND expires_at>clock_timestamp() RETURNING id`, credential, capability, digest, recovery).Scan(&id)
+	return id, token, err
+}
+
+type actor struct {
+	ID, User, Role string
+	Recovery       bool
+}
+
+func identify(ctx context.Context, tx *sql.Tx, token string) (actor, error) {
+	var who actor
+	d := sha256.Sum256([]byte(token))
+	human := strings.HasPrefix(token, "af_op_")
+	err := tx.QueryRowContext(ctx, `SELECT g.id,o.user_id,g.capability,g.can_recover FROM route_grants g JOIN operator_credentials o ON o.id=g.credential
+ WHERE (($2 AND g.capability='approve' AND o.digest=$1) OR (NOT $2 AND g.delegation=$1))
+ AND NOT g.revoked AND o.revoked_at IS NULL AND least(g.expires,o.expires_at)>clock_timestamp()
+ ORDER BY g.expires DESC LIMIT 1 FOR UPDATE OF g,o`, d[:], human).Scan(&who.ID, &who.User, &who.Role, &who.Recovery)
+	if err != nil {
+		return actor{}, Denied
+	}
+	return who, nil
+}
+
+var nonce = regexp.MustCompile("^[A-Za-z0-9_-]{8,64}$")
+
+func (s *Service) Do(ctx context.Context, token, action string, in Input) (reply Reply, failure error) {
+	defer func() {
+		if failure != nil {
+			switch action {
+			case "submit_proposal", "approve", "reject", "apply", "verify":
+				slog.Warn("route operation denied or unconfirmed", "action", action)
+			}
+		}
+	}()
+	if !s.write.TryLock() {
+		return Reply{}, Denied
+	}
+	defer s.write.Unlock()
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return Reply{}, Denied
+	}
+	defer tx.Rollback()
+	who, err := identify(ctx, tx, token)
+	if err != nil {
+		return Reply{}, Denied
+	}
+	defer func() {
+		if failure == nil {
+			return
+		}
+		switch action {
+		case "submit_proposal", "approve", "reject", "apply", "verify":
+			tx.Rollback()
+			audit, cancel := context.WithTimeout(context.WithoutCancel(ctx), 500*time.Millisecond)
+			defer cancel()
+			var id any
+			if auth.ValidID(in.ID) {
+				id = in.ID
+			}
+			if _, e := s.DB.ExecContext(audit, "INSERT INTO route_audit(actor,action,change_id) VALUES($1,$2,(SELECT id FROM route_changes WHERE id=$3))", who.ID, action+"_failed", id); e != nil {
+				slog.Error("route failure audit unavailable", "action", action)
+			}
+		}
+	}()
+	r := Reply{Polls: int(s.polls.Load()), FailedPolls: int(s.failedPolls.Load()), Route: s.Pool.Snapshot(), Evidence: s.read()}
+	var now time.Time
+	if tx.QueryRowContext(ctx, "SELECT max(version),clock_timestamp() FROM route_versions").Scan(&r.Target, &now) != nil || r.Target == 0 {
+		return Reply{}, Denied
+	}
+	if now.Before(s.watermark) || now.Sub(time.Now()).Abs() > 3*time.Second {
+		return Reply{}, Denied
+	}
+	s.watermark = now
+	current := r.Target == r.Route.Version && r.Route.Draining == 0
+	eligible := func(base int64, a, b int, e Evidence, rollback, recovery bool) bool {
+		if recovery {
+			// Only restore the exact still-serving version, never arbitrary weights.
+			x := r.Route
+			return !rollback && base == r.Target && base > x.Version && x.Draining == 0 && x.Strategy == routing.Weighted && len(x.Instances) == 2 && x.Instances[0].Weight == a && x.Instances[1].Weight == b
+		}
+		if !current || base != r.Target {
+			return false
+		}
+		if rollback {
+			var ok bool
+			return r.Route.Strategy == routing.Weighted && tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM route_versions WHERE version=$1 AND a=$2 AND b=$3 AND NOT EXISTS (SELECT 1 FROM route_changes WHERE applied=$1+1 AND recovery))", base-1, a, b).Scan(&ok) == nil && ok
+		}
+		var pending bool
+		if tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM route_changes WHERE applied=$1 AND NOT recovery AND NOT rollback AND coalesce(verification->>'Result','')!='improved')", base).Scan(&pending) != nil || pending {
+			return false
+		}
+		return e.ID == r.Evidence.ID && safe(r.Route, e, a, b, now)
+	}
+	var change Change
+	var proposer string
+	switch action {
+	case "get_route", "compare_instances":
+		return r, nil
+	case "evaluate_weights", "submit_proposal":
+		r.Allowed = in.Evidence == r.Evidence.ID && eligible(in.Base, in.A, in.B, r.Evidence, in.Rollback, in.Recovery)
+		switch {
+		case in.Base != r.Target || (!current && !in.Recovery):
+			r.Reason = "version_conflict"
+		case in.Evidence != r.Evidence.ID:
+			r.Reason = "stale_evidence"
+		case !r.Allowed:
+			r.Reason = "policy_or_evidence_blocked"
+		default:
+			r.Reason = "eligible"
+			r.ShareA = float64(in.A) / float64(in.A+in.B)
+		}
+		if action == "evaluate_weights" {
+			return r, nil
+		}
+		if who.Role != "propose" || !nonce.MatchString(in.Nonce) {
+			return Reply{}, Denied
+		}
+		var existing string
+		err = tx.QueryRowContext(ctx, "SELECT id FROM route_changes WHERE proposer=$1 AND nonce=$2", who.ID, in.Nonce).Scan(&existing)
+		if err == nil {
+			in.ID = existing
+		} else {
+			if !errors.Is(err, sql.ErrNoRows) || !r.Allowed {
+				return Reply{}, Denied
+			}
+			raw, err := json.Marshal(r.Evidence)
+			if err != nil {
+				return Reply{}, Denied
+			}
+			err = tx.QueryRowContext(ctx, `INSERT INTO route_changes(proposer,nonce,base,a,b,rollback,evidence,expires,recovery)
+ VALUES($1,$2,$3,$4,$5,$6,$7,clock_timestamp()+interval '5 minutes',$8) RETURNING id`, who.ID, in.Nonce, in.Base, in.A, in.B, in.Rollback, raw, in.Recovery).Scan(&in.ID)
+			if err != nil {
+				return Reply{}, Denied
+			}
+			if _, err = tx.ExecContext(ctx, "INSERT INTO route_audit(actor,action,change_id) VALUES($1,$2,$3)", who.ID, action, in.ID); err != nil {
+				return Reply{}, Denied
+			}
+		}
+	case "get_change", "approve", "reject", "apply", "verify":
+	default:
+		return Reply{}, Denied
+	}
+	if !auth.ValidID(in.ID) {
+		return Reply{}, Denied
+	}
+	var raw, verified []byte
+	var owner, approval string
+	var active bool
+	err = tx.QueryRowContext(ctx, `SELECT c.id,c.base,c.a,c.b,c.recovery,c.rollback,c.evidence,c.expires,c.rejected,coalesce(c.applied,0),coalesce(c.approver::text,''),c.proposer,o.user_id,
+ NOT g.revoked AND o.revoked_at IS NULL AND least(g.expires,o.expires_at)>clock_timestamp(),c.verification
+ FROM route_changes c JOIN route_grants g ON g.id=c.proposer JOIN operator_credentials o ON o.id=g.credential
+ WHERE c.id=$1 FOR UPDATE OF c,g,o`, in.ID).Scan(&change.ID, &change.Base, &change.A, &change.B, &change.Recovery, &change.Rollback, &raw, &change.Expires, &change.Rejected, &change.Applied, &approval, &proposer, &owner, &active, &verified)
+	if err != nil || json.Unmarshal(raw, &change.Evidence) != nil {
+		return Reply{}, Denied
+	}
+	if who.Role == "approve" {
+		change.ProposerGrant = proposer
+	}
+	change.Verification = verified
+	change.Approved = approval != "" && !change.Rejected
+	r.Change = &change
+	if action == "submit_proposal" && (proposer != who.ID || change.Base != in.Base || change.A != in.A || change.B != in.B || change.Recovery != in.Recovery || change.Rollback != in.Rollback || change.Evidence.ID != in.Evidence) {
+		return Reply{}, Denied
+	}
+	if action == "get_change" || action == "submit_proposal" {
+		return r, tx.Commit()
+	}
+	if (change.Recovery && !who.Recovery) || who.Role != "approve" || owner == who.User || change.Rejected {
+		return Reply{}, Denied
+	}
+	if action == "apply" && change.Applied != 0 && approval == who.ID {
+		return r, nil
+	}
+	if action == "verify" {
+		if !fresh(r.Evidence, now) || !r.Evidence.Windows[1].End.After(change.Evidence.Windows[1].End) || change.Applied == 0 || change.Applied != r.Target || !current || r.Evidence.Version != change.Applied || len(change.Verification) > 0 {
+			return Reply{}, Denied
+		}
+		report := verify(change.Evidence, r.Evidence)
+		for _, w := range r.Evidence.Windows {
+			if w.Requests == 0 || math.Abs(float64(w.A.Primary)/float64(w.Requests)-float64(change.A)/float64(change.A+change.B)) > .05 {
+				return Reply{}, Denied
+			}
+		}
+		if report == "insufficient" {
+			return Reply{}, Denied
+		}
+		payload, _ := json.Marshal(struct {
+			Result string
+			After  Evidence
+		}{report, r.Evidence})
+		_, err = tx.ExecContext(ctx, "UPDATE route_changes SET verification=$2 WHERE id=$1", in.ID, payload)
+		change.Verification = payload
+	} else {
+		// Recheck time and both credential chains after acquiring all row locks.
+		var authorized bool
+		err = tx.QueryRowContext(ctx, `SELECT count(*)=2 AND clock_timestamp()<$3
+ FROM route_grants g JOIN operator_credentials o ON g.credential=o.id
+ WHERE g.id IN ($1,$2) AND NOT g.revoked AND o.revoked_at IS NULL
+ AND least(g.expires,o.expires_at)>clock_timestamp()`, who.ID, proposer, change.Expires).Scan(&authorized)
+		if err != nil || !authorized || !active || !now.Before(change.Expires) || change.Applied != 0 {
+			return Reply{}, Denied
+		}
+		r.Route = s.Pool.Snapshot()
+		r.Evidence = s.read()
+		if action != "reject" && !eligible(change.Base, change.A, change.B, change.Evidence, change.Rollback, change.Recovery) {
+			return Reply{}, Denied
+		}
+		switch action {
+		case "approve", "reject":
+			if change.Approved {
+				return Reply{}, Denied
+			}
+			change.Rejected = action == "reject"
+			change.Approved = !change.Rejected
+			_, err = tx.ExecContext(ctx, "UPDATE route_changes SET approver=$1,rejected=$2 WHERE id=$3", who.ID, change.Rejected, in.ID)
+		case "apply":
+			if approval != who.ID {
+				return Reply{}, Denied
+			}
+			change.Applied = change.Base + 1
+			_, err = tx.ExecContext(ctx, "INSERT INTO route_versions(version,a,b) VALUES($1,$2,$3)", change.Applied, change.A, change.B)
+			if err == nil {
+				_, err = tx.ExecContext(ctx, "UPDATE route_changes SET applied=$1 WHERE id=$2", change.Applied, in.ID)
+			}
+			r.Target = change.Applied
+		default:
+			return Reply{}, Denied
+		}
+	}
+	if err != nil {
+		return Reply{}, Denied
+	}
+	if _, err = tx.ExecContext(ctx, "INSERT INTO route_audit(actor,action,change_id) VALUES($1,$2,$3)", who.ID, action, in.ID); err != nil {
+		return Reply{}, Denied
+	}
+	return r, tx.Commit()
+}

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/dazhongzong/agentflow/internal/billing"
+	"github.com/dazhongzong/agentflow/internal/routing"
 	"github.com/gin-gonic/gin"
 )
 
@@ -16,6 +17,8 @@ type observationKey struct{}
 
 // Only the handler goroutine updates the record, including deferred cleanup.
 type observation struct {
+	route                        routing.Trace
+	write                        time.Duration
 	start                        time.Time
 	ttft, admit, reserve, finish time.Duration
 	mode, outcome, result        string
@@ -44,7 +47,7 @@ func accessLog(logger *slog.Logger, m *Metrics) gin.HandlerFunc {
 		o := &observation{start: time.Now(), mode: "unknown"}
 		chat := c.FullPath() == "/v1/chat/completions"
 		if chat {
-			c.Request = c.Request.WithContext(context.WithValue(ctx, observationKey{}, o))
+			c.Request = c.Request.WithContext(routing.WithTrace(context.WithValue(ctx, observationKey{}, o), &o.route))
 			if m != nil {
 				m.active.Inc()
 				defer m.active.Dec()
@@ -75,6 +78,7 @@ func accessLog(logger *slog.Logger, m *Metrics) gin.HandlerFunc {
 				if m != nil {
 					m.record(o, status, elapsed)
 				}
+				attrs = append(attrs, slog.Any("route_trace", o.route), slog.Duration("sse_write", o.write))
 				attrs = append(attrs, slog.String("mode", o.mode), slog.String("outcome", o.outcome),
 					slog.String("billing_result", o.result), slog.Bool("quota_cleanup_failed", o.quotaFailed),
 					slog.String("usage_kind", o.evidence.Kind))
@@ -96,6 +100,24 @@ func accessLog(logger *slog.Logger, m *Metrics) gin.HandlerFunc {
 }
 
 func (m *Metrics) record(o *observation, status int, elapsed time.Duration) {
+	if m.OnChat != nil {
+		m.OnChat(o.route, o.mode, o.outcome, o.ttft, elapsed, o.reserve+o.finish, o.admit, o.write, o.quotaFailed)
+	}
+	for i, a := range o.route.Attempts {
+		m.attempts.WithLabelValues(a.Endpoint, o.mode, strconv.Itoa(i+1), a.Result).Inc()
+		observe := func(phase string, d time.Duration) {
+			m.timing.WithLabelValues(a.Endpoint, o.mode, phase).Observe(d.Seconds())
+		}
+		observe("provider", a.Call)
+		observe("held", a.Held)
+		if a.Result == "ok" && a.FirstElapsed > 0 {
+			observe("first_wait", a.FirstWait)
+			observe("first_elapsed", a.FirstElapsed)
+		}
+	}
+	if o.write > 0 {
+		m.stage.WithLabelValues("sse_write").Observe(o.write.Seconds())
+	}
 	m.requests.WithLabelValues(o.mode, strconv.Itoa(status), o.outcome).Inc()
 	m.duration.WithLabelValues(o.mode).Observe(elapsed.Seconds())
 	if o.admit > 0 {

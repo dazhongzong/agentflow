@@ -85,8 +85,23 @@ printf 'PostgreSQL server: %s\n' "$(psql -d agentflow -c 'SHOW server_version')"
 
 export AF_TEST_BINARY="$(realpath "$binary")"
 export AF_TEST_COMPOSE_PROJECT="$project" AF_TEST_COMPOSE_FILE="$(pwd)/deploy/compose/compose.yml"
-unset AF_TEST_LOAD AF_METRICS_TOKEN AF_MOCK_TENANTS AF_MOCK_ROUTING
+unset AF_GOVERNANCE AF_TEST_LOAD AF_METRICS_TOKEN AF_MOCK_TENANTS AF_MOCK_ROUTING
 unset AF_QUOTA_RPM AF_QUOTA_TPM AF_QUOTA_INFLIGHT AF_MOCK_ENDPOINT_CAPACITY
+governance_test() {
+    go build -o bin/agentflow-mcp ./cmd/mcp
+    AF_TEST_MCP="$(realpath bin/agentflow-mcp)" go test -race -tags=integration -count=1 -timeout=130s -v ./internal/governance
+}
+if [[ "$mode" == isolation ]]; then
+    "$3" up
+    psql -d agentflow -c 'INSERT INTO route_versions(version,a,b) VALUES(1,2,1)'
+    AF_TEST_ISOLATION=1 go test -tags=integration -run '^TestIsolation$' -count=1 -timeout=155s -v ./tests/integration
+    exit 0
+fi
+if [[ "$mode" == governance ]]; then
+    "$3" up
+    governance_test
+    exit 0
+fi
 if [[ "$mode" == load ]]; then
     "$3" up
     AF_TEST_LOAD=1 go test -tags=integration -count=1 -timeout=120s -v ./tests/integration
@@ -100,6 +115,10 @@ if [[ "$mode" == integration ]]; then
     "${compose[@]}" stop redis
 
     "$3" up
+    test "$( "$3" version)" = "migration version 4"
+    "$3" down
+    test "$( "$3" version)" = "migration version 3"
+    "$3" down
     test "$( "$3" version)" = 'migration version 2'
     "$3" down
     test "$( "$3" version)" = 'migration version 1'
@@ -156,6 +175,7 @@ if [[ "$mode" == integration ]]; then
     echo 'Migrations: empty, up, repeated up, down, version and dirty failures verified with Redis offline'
     start_dependencies redis
     go test -race -tags=integration -run "^TestBilling" -count=1 -timeout=45s -v ./internal/billing ./internal/httpapi ./cmd/admin
+    governance_test
     go test -race -tags=integration -run "^TestGateway$" -count=1 -timeout=30s -v ./tests/integration
 fi
 

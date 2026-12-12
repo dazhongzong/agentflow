@@ -1,0 +1,287 @@
+//go:build integration
+
+package governance
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"github.com/gin-gonic/gin"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/dazhongzong/agentflow/internal/auth"
+	"github.com/dazhongzong/agentflow/internal/config"
+	"github.com/dazhongzong/agentflow/internal/model"
+	"github.com/dazhongzong/agentflow/internal/platform/db"
+	"github.com/dazhongzong/agentflow/internal/routing"
+)
+
+type delayedMock struct {
+	model.Mock
+	delay *atomic.Int64
+}
+
+func (m delayedMock) OpenStream(ctx context.Context, r model.CompletionRequest) (model.Stream, error) {
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-time.After(time.Duration(m.delay.Load())):
+	}
+	return m.Mock.OpenStream(ctx, r)
+}
+
+func TestGovernance(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)
+	defer cancel()
+	check := func(e error) {
+		t.Helper()
+		if e != nil {
+			t.Fatal(e)
+		}
+	}
+	cfg, err := config.LoadDatabase()
+	check(err)
+	if !strings.HasPrefix(os.Getenv("AF_TEST_COMPOSE_PROJECT"), "agentflow-af01c-") || !strings.HasSuffix(strings.SplitN(cfg.URL, "?", 2)[0], "@127.0.0.1:"+os.Getenv("AF_POSTGRES_PORT")+"/agentflow") {
+		t.Fatal("use make test-db")
+	}
+	database, err := db.Open(ctx, cfg)
+	check(err)
+	defer database.SQL.Close()
+	svc := auth.NewService(auth.NewPostgresStore(database.GORM))
+	user := func() auth.IssuedOperator {
+		x, e := svc.Bootstrap(ctx, strings.ToLower(rand.Text()), rand.Text(), time.Hour)
+		check(e)
+		return x
+	}
+	proposer, human := user(), user()
+	grant := func(u auth.IssuedOperator, role string) string {
+		_, secret, e := Enroll(ctx, database.SQL, u.UserID, role)
+		check(e)
+		return secret
+	}
+	delegate := grant(proposer, "propose")
+	grant(proposer, "approve")
+	grant(human, "approve")
+	_, err = database.SQL.ExecContext(ctx, "INSERT INTO route_versions(version,a,b) VALUES(1,2,1)")
+	check(err)
+	live := os.Getenv("AF_LIVE_DELAY") == "1"
+	var da, dbDelay atomic.Int64
+	if live {
+		da.Store(int64(100 * time.Millisecond))
+	}
+	endpoint := func(id string, w int) routing.Endpoint {
+		d := &da
+		if id == "mock-b" {
+			d = &dbDelay
+		}
+		return routing.Endpoint{ID: id, Weight: w, Provider: delayedMock{delay: d}, Probe: func(context.Context) error { return nil }}
+	}
+	pool, err := routing.New([]routing.Endpoint{endpoint("mock-a", 2), endpoint("mock-b", 1)}, routing.Weighted, nil)
+	check(err)
+	s := Service{DB: database.SQL, Pool: pool}
+	check(s.Sync(ctx))
+	router := gin.New()
+	s.Register(router)
+	host := httptest.NewServer(router)
+	defer host.Close()
+	addr := strings.TrimPrefix(host.URL, "http://")
+	cmd := exec.CommandContext(ctx, os.Getenv("AF_TEST_MCP"))
+	cmd.Env = []string{"AF_HTTP_ADDR=" + addr, "AF_DELEGATION=" + delegate}
+	client := mcp.NewClient(&mcp.Implementation{Name: "fixture", Version: "1"}, nil)
+	session, err := client.Connect(ctx, &mcp.CommandTransport{Command: cmd}, nil)
+	check(err)
+	defer session.Close()
+	tool := func(name string, in Input) Reply {
+		t.Helper()
+		res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: in})
+		check(err)
+		if res.IsError {
+			t.Fatalf("MCP %s denied", name)
+		}
+		content, ok := res.StructuredContent.(map[string]any)
+		if !ok {
+			t.Fatal("no structured output")
+		}
+		var out Reply
+		check(json.Unmarshal([]byte(content["JSON"].(string)), &out))
+		return out
+	}
+	probe, stop := context.WithCancel(ctx)
+	defer stop()
+	go pool.Probe(probe)
+	for pool.Snapshot().Instances[1].LastProbe.IsZero() || pool.Snapshot().Instances[0].LastProbe.IsZero() {
+		check(ctx.Err())
+		time.Sleep(time.Millisecond)
+	}
+	// Replay deterministic timing observations through actual weighted scheduling.
+	replay := func(version int64, slowB bool) {
+		if live && slowB {
+			dbDelay.Store(int64(180 * time.Millisecond))
+		} else {
+			dbDelay.Store(0)
+		}
+		now := time.Now()
+		s.start = time.Time{}
+		s.sample(now.Add(-120*time.Second), pool.Snapshot())
+		for round := range 2 {
+			for range 50 {
+				type result struct {
+					tr  routing.Trace
+					err error
+				}
+				results := make(chan result, 6)
+				for range 6 {
+					go func() {
+						var tr routing.Trace
+						stream, err := pool.OpenStream(routing.WithTrace(ctx, &tr), model.CompletionRequest{})
+						if err == nil {
+							for {
+								chunk, e := stream.Recv(ctx)
+								if e != nil || chunk.Done {
+									err = e
+									break
+								}
+							}
+							if e := stream.Close(); err == nil {
+								err = e
+							}
+						}
+						results <- result{tr, err}
+					}()
+				}
+				for range 6 {
+					res := <-results
+					check(res.err)
+					tr := res.tr
+					a := &tr.Attempts[0]
+					latency := time.Millisecond
+					if a.Endpoint == "mock-a" {
+						latency += 100 * time.Millisecond
+					} else if slowB {
+						latency += 180 * time.Millisecond
+					}
+					if live {
+						s.Record(tr, "sse", "ok", a.FirstElapsed, a.Held, 0, 0, 0, false)
+						continue
+					}
+					a.Held = latency
+					a.FirstWait = latency
+					s.Record(tr, "sse", "ok", latency, latency, 0, 0, 0, false)
+				}
+			}
+			for tick := 1; tick <= 30; tick++ {
+				s.sample(now.Add(time.Duration(round-2)*time.Minute+time.Duration(tick)*2*time.Second), pool.Snapshot())
+			}
+		}
+		if live {
+			// Compress only the observation clock. Preserve actual request timings.
+			end := time.Now()
+			s.lastSample = end
+			s.latest.Windows[0].End = end.Add(-time.Minute)
+			s.latest.Windows[1].End = end
+		}
+		e := s.read()
+		t.Logf("live=%t v%d first choices %d:%d TTFT mean %.2f ms", live, version, e.Windows[1].A.Primary, e.Windows[1].B.Primary, e.Windows[1].TTFTMS/300)
+		if e.Version != version {
+			t.Fatal("wrong version")
+		}
+	}
+	call := func(token, action string, in Input) Reply {
+		t.Helper()
+		r, err := s.Do(ctx, token, action, in)
+		check(err)
+		return r
+	}
+	deny := func(token, action string, in Input) {
+		t.Helper()
+		if _, err := s.Do(ctx, token, action, in); err == nil {
+			t.Fatal("unexpected grant", action)
+		}
+	}
+	replay(1, false)
+	in := Input{Base: 1, A: 1, B: 1, Evidence: tool("compare_instances", Input{}).Evidence.ID, Nonce: rand.Text()}
+	deny(grant(user(), "read"), "submit_proposal", in)
+	if !tool("evaluate_weights", in).Allowed {
+		t.Fatal("evaluation")
+	}
+	publish := func(in Input) Input {
+		t.Helper()
+		id := Input{ID: tool("submit_proposal", in).Change.ID}
+		if call(delegate, "submit_proposal", in).Change.ID != id.ID {
+			t.Fatal("nonce")
+		}
+		conflict := in
+		conflict.A++
+		deny(delegate, "submit_proposal", conflict)
+		deny(delegate, "approve", id)
+		deny(proposer.Credential, "approve", id)
+		deny(human.Credential, "apply", id)
+		_, err := Call(ctx, addr, human.Credential, "approve", id)
+		check(err)
+		_, err = Call(ctx, addr, human.Credential, "apply", id)
+		check(err)
+		call(human.Credential, "apply", id)
+		check(s.Sync(ctx))
+		return id
+	}
+	id := publish(in)
+	replay(2, false)
+	if verify(s.read(), s.read()) != "no_gain" {
+		t.Fatal("no-op verification")
+	}
+	first := call(delegate, "get_change", id).Change.Evidence
+	if verify(first, s.read()) != "improved" {
+		t.Fatal("missed improvement")
+	}
+	replay(2, true)
+	report := call(human.Credential, "verify", id)
+	if !bytes.Contains(report.Change.Verification, []byte("degraded")) {
+		t.Fatal("missed regression")
+	}
+	deny(delegate, "submit_proposal", Input{Base: 1, A: 1, B: 1, Evidence: in.Evidence, Nonce: rand.Text()})
+	publish(Input{Base: 2, A: 2, B: 1, Evidence: tool("compare_instances", Input{}).Evidence.ID, Nonce: rand.Text(), Rollback: true})
+	replay(3, false)
+	if pool.Snapshot().Instances[0].Weight != 2 {
+		t.Fatal("rollback")
+	}
+	_, err = database.SQL.ExecContext(ctx, "INSERT INTO route_versions(version,a,b) VALUES(4,1,1)")
+	check(err)
+	recovery := Input{Base: 4, A: 2, B: 1, Recovery: true, Nonce: rand.Text(), Evidence: s.read().ID}
+	bad := recovery
+	bad.A = 3
+	deny(delegate, "submit_proposal", bad)
+	// Exercise recovery without relying on the MCP rate limiter.
+	rid := Input{ID: call(delegate, "submit_proposal", recovery).Change.ID}
+	deny(human.Credential, "approve", rid)
+	recoveryHuman := user()
+	grant(recoveryHuman, "approve-recovery")
+	call(recoveryHuman.Credential, "approve", rid)
+	call(recoveryHuman.Credential, "apply", rid)
+	check(s.Sync(ctx))
+	if pool.Snapshot().Version != 5 {
+		t.Fatal("recovery")
+	}
+	replay(5, false)
+	deny(delegate, "submit_proposal", Input{Base: 5, A: 1, B: 1, Rollback: true, Evidence: s.read().ID, Nonce: rand.Text()})
+	next := Input{Base: 5, A: 1, B: 1, Evidence: s.read().ID, Nonce: rand.Text()}
+	pending := Input{ID: call(delegate, "submit_proposal", next).Change.ID}
+	if call(human.Credential, "approve", pending).Change.ProposerGrant == "" {
+		t.Fatal("missing grant")
+	}
+	check(svc.RevokeOperator(ctx, proposer.TenantID, proposer.UserID))
+	deny(human.Credential, "apply", pending)
+	deny(delegate, "get_route", Input{})
+	var n int
+	check(database.SQL.QueryRowContext(ctx, "SELECT count(*) FROM route_audit WHERE action='apply_failed' AND change_id=$1", pending.ID).Scan(&n))
+	if n != 1 {
+		t.Fatal("failure audit")
+	}
+}

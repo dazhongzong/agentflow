@@ -1,11 +1,11 @@
 # Project status
 
-Current: AF-08 / ACCEPTED
-Last accepted task: AF-08
+Current: AF-09～13 / ACCEPTED
+Last accepted task: AF-13
+
+- [单进程 Mock 治理](docs/GOVERNANCE.md#6-实现与复核草稿) 已通过[PR #16](https://github.com/dazhongzong/agentflow/pull/16) 增量审查，负责人批准验收。[Ubuntu 隔离验收与实测演示](docs/GOVERNANCE.md#ubuntu-2404-实测) 通过。实测使用加速窗口与模拟审批，真实人员及 AI 客户端联调待验。WSL2 开关治理均出现 Redis 回拨和 503，最大回拨 8234 ms，根因待查。
 
 - 负责人批准 [AF-08 Gateway Mock MVP](docs/tasks/AF-08.md) 最终验收。真实 Provider 验证暂缓，兼容范围、usage 语义与实际费用未测。
-- [PR #14](https://github.com/dazhongzong/agentflow/pull/14) 已审查提交 `3e47f337bb409b2093f0e992d56285203084816d` 的 [CI #48918569619](https://github.com/dazhongzong/agentflow/actions/runs/48918569619) 通过。本地 make check、遥测专项竞态与端到端验收通过。
-- [Ubuntu Mock 压测](https://github.com/dazhongzong/agentflow/actions/runs/48917938235/job/150449559877) 三组通过，6470 次成功请求的用量、配额和账本一致。WSL2 异常记录见任务卡。
 
 ## 非阻塞遗留风险
 

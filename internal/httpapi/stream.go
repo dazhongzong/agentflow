@@ -181,6 +181,10 @@ func (api inferenceAPI) writeSSE(c *gin.Context, ctx context.Context, frame []by
 	if err := controller.SetWriteDeadline(deadline); err != nil {
 		return err
 	}
+	if o := observed(ctx); o != nil {
+		start := time.Now()
+		defer func() { o.write += time.Since(start) }()
+	}
 	if _, err := c.Writer.Write(frame); err != nil {
 		return err
 	}

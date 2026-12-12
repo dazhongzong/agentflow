@@ -18,6 +18,7 @@ import (
 	"github.com/dazhongzong/agentflow/internal/billing"
 	"github.com/dazhongzong/agentflow/internal/config"
 	"github.com/dazhongzong/agentflow/internal/gateway"
+	"github.com/dazhongzong/agentflow/internal/governance"
 	"github.com/dazhongzong/agentflow/internal/httpapi"
 	"github.com/dazhongzong/agentflow/internal/model"
 	"github.com/dazhongzong/agentflow/internal/platform/db"
@@ -108,6 +109,7 @@ func run(logger *slog.Logger) (err error) {
 
 	var ready atomic.Bool
 	metrics := httpapi.NewMetrics(database.SQL)
+	metrics.TrackPool(endpoints)
 	access, flush := metrics.AccessLogger(os.Stdout)
 	defer flush()
 	router := httpapi.NewObservedRouter(access, &ready, metrics,
@@ -116,6 +118,32 @@ func run(logger *slog.Logger) (err error) {
 	)
 	if err := metrics.RegisterScrape(router, os.Getenv("AF_METRICS_TOKEN")); err != nil {
 		return errors.Join(err, listener.Close())
+	}
+	switch os.Getenv("AF_GOVERNANCE") {
+	case "":
+	case "single-mock":
+		pool, openErr := db.OpenPool(cfg.Database)
+		if openErr != nil {
+			return errors.Join(openErr, listener.Close())
+		}
+		pool.SetMaxOpenConns(2)
+		pool.SetMaxIdleConns(1)
+		defer pool.Close()
+		control := &governance.Service{DB: pool, Pool: endpoints}
+		ctx, cancel := context.WithTimeout(signals, 3*time.Second)
+		loadErr := control.Sync(ctx)
+		cancel()
+		if loadErr != nil {
+			return errors.Join(loadErr, listener.Close())
+		}
+		control.Register(router)
+		metrics.OnChat = control.Record
+		worker, stopWorker := context.WithCancel(signals)
+		done := make(chan struct{})
+		go func() { defer close(done); control.Run(worker) }()
+		defer func() { stopWorker(); <-done }()
+	default:
+		return errors.Join(errors.New("invalid AF_GOVERNANCE"), listener.Close())
 	}
 	authService := auth.NewService(auth.NewPostgresStore(database.GORM))
 	httpapi.RegisterAuthRoutes(router, authService)
