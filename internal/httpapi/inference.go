@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/dazhongzong/agentflow/internal/auth"
+	"github.com/dazhongzong/agentflow/internal/billing"
 	"github.com/dazhongzong/agentflow/internal/gateway"
 	"github.com/dazhongzong/agentflow/internal/model"
 	"github.com/dazhongzong/agentflow/internal/quota"
@@ -17,8 +18,8 @@ import (
 
 const inferenceBodyLimit = 1 << 20
 
-func RegisterInferenceRoutes(router *gin.Engine, service *auth.Service, inference *gateway.Service, limiter *quota.Limiter) {
-	api := inferenceAPI{service: inference, limiter: limiter, readTimeout: 10 * time.Second, streamLimits: streamLimits{first: 15 * time.Second, total: 120 * time.Second, write: 5 * time.Second}}
+func RegisterInferenceRoutes(router *gin.Engine, service *auth.Service, inference *gateway.Service, limiter *quota.Limiter, budget budgetStore) {
+	api := inferenceAPI{service: inference, limiter: limiter, budget: budget, readTimeout: 10 * time.Second, streamLimits: streamLimits{first: 15 * time.Second, total: 120 * time.Second, write: 5 * time.Second}}
 	group := router.Group("/v1")
 	group.GET("/models", RequireKey(service, auth.ScopeModelsRead), api.list)
 	group.POST("/chat/completions", api.boundBodyRead, RequireKey(service, auth.ScopeChat), api.complete)
@@ -27,6 +28,7 @@ func RegisterInferenceRoutes(router *gin.Engine, service *auth.Service, inferenc
 type inferenceAPI struct {
 	service      *gateway.Service
 	limiter      *quota.Limiter
+	budget       budgetStore
 	readTimeout  time.Duration
 	streamLimits streamLimits
 }
@@ -61,8 +63,11 @@ func (api inferenceAPI) complete(c *gin.Context) {
 		writeInferenceError(c, err)
 		return
 	}
-	actual := 0 // Failure before dispatch is known not to have executed.
 	id := authRequestID(ctx)
+	accounting := requestAccounting{
+		request: ctx, budget: api.budget, tenant: principal.TenantID,
+		id: id, evidence: billing.Evidence{Kind: billing.NotExecuted},
+	}
 	if api.limiter != nil {
 		reserve, cancel := context.WithTimeout(ctx, time.Second)
 		err := api.limiter.Reserve(reserve, principal.TenantID, id)
@@ -70,26 +75,40 @@ func (api inferenceAPI) complete(c *gin.Context) {
 		if err != nil {
 			if errors.Is(err, quota.ErrUnavailable) {
 				// The Redis reply may have been lost after admission. Never dispatch.
-				defer api.settleQuota(ctx, principal.TenantID, id, &actual)
+				defer api.settleQuota(ctx, principal.TenantID, id, &accounting.evidence)
 			}
 			writeInferenceError(c, err)
 			return
 		}
-		defer api.settleQuota(ctx, principal.TenantID, id, &actual)
+		defer api.settleQuota(ctx, principal.TenantID, id, &accounting.evidence)
+	}
+	if api.budget != nil {
+		reserve, cancel := context.WithTimeout(ctx, time.Second)
+		err := api.budget.Reserve(reserve, principal.TenantID, id, call.Model, billing.MockPriceVersion)
+		cancel()
+		if err != nil {
+			writeInferenceError(c, err)
+			return
+		}
+		defer accounting.cleanup()
 	}
 	if ctx.Err() != nil {
 		return
 	}
 	if call.Stream {
-		api.stream(c, call, &actual)
+		api.stream(c, call, &accounting)
 		return
 	}
-	actual = quota.UnknownUsage
+	accounting.evidence = billing.Evidence{Kind: billing.Unknown}
 	response, err := api.service.Complete(ctx, call)
 	if knownNotExecuted(err) {
-		actual = 0
+		accounting.evidence = billing.Evidence{Kind: billing.NotExecuted}
 	} else {
-		actual = usageTokens(&response.Usage)
+		accounting.evidence = usageEvidence(&response.Usage)
+	}
+	if persistErr := accounting.persist(); persistErr != nil {
+		writeInferenceError(c, persistErr)
+		return
 	}
 	if err != nil {
 		writeInferenceError(c, err)
@@ -117,6 +136,11 @@ func writeInferenceError(c *gin.Context, err error) {
 		writeError(c, http.StatusBadRequest, "invalid_request", "unsupported or invalid inference request")
 	case errors.Is(err, gateway.ErrModelNotFound):
 		writeError(c, http.StatusNotFound, "model_not_found", "model not found")
+	case errors.Is(err, billing.ErrBudget):
+		writeError(c, http.StatusPaymentRequired, "insufficient_budget", "insufficient mock budget")
+	case errors.Is(err, billing.ErrUnavailable), errors.Is(err, billing.ErrReplay),
+		errors.Is(err, billing.ErrConflict), errors.Is(err, billing.ErrInvalid), errors.Is(err, billing.ErrNotFound):
+		writeError(c, http.StatusServiceUnavailable, "billing_unavailable", "billing unavailable")
 	case errors.Is(err, quota.ErrExceeded):
 		writeError(c, http.StatusTooManyRequests, "quota_exceeded", "tenant quota exceeded")
 	case errors.Is(err, quota.ErrDuplicate), errors.Is(err, quota.ErrUnavailable):
@@ -132,10 +156,17 @@ func writeInferenceError(c *gin.Context, err error) {
 	}
 }
 
-func (api inferenceAPI) settleQuota(request context.Context, tenant, id string, actual *int) {
+func (api inferenceAPI) settleQuota(request context.Context, tenant, id string, evidence *billing.Evidence) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(request), time.Second)
 	defer cancel()
-	if err := api.limiter.Settle(ctx, tenant, id, *actual); err != nil {
+	actual := quota.UnknownUsage
+	switch evidence.Kind {
+	case billing.NotExecuted:
+		actual = 0
+	case billing.Known:
+		actual = int(evidence.Input + evidence.Output)
+	}
+	if err := api.limiter.Settle(ctx, tenant, id, actual); err != nil {
 		slog.WarnContext(ctx, "tenant quota settlement failed", "request_id", id)
 	}
 }
@@ -144,11 +175,11 @@ func knownNotExecuted(err error) bool {
 	return errors.Is(err, model.ErrNotExecuted) || errors.Is(err, gateway.ErrUnavailable)
 }
 
-func usageTokens(usage *model.Usage) int {
-	if usage == nil || usage.TotalTokens <= 0 || usage.TotalTokens > quota.MaxTokens ||
+func usageEvidence(usage *model.Usage) billing.Evidence {
+	if usage == nil || usage.TotalTokens <= 0 || int64(usage.TotalTokens) > billing.MaxTokens ||
 		usage.PromptTokens < 0 || usage.PromptTokens > usage.TotalTokens ||
 		usage.CompletionTokens != usage.TotalTokens-usage.PromptTokens {
-		return quota.UnknownUsage
+		return billing.Evidence{Kind: billing.Unknown}
 	}
-	return usage.TotalTokens
+	return billing.Evidence{Kind: billing.Known, Input: int64(usage.PromptTokens), Output: int64(usage.CompletionTokens)}
 }

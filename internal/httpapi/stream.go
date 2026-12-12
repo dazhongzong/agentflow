@@ -8,9 +8,9 @@ import (
 	"os"
 	"time"
 
+	"github.com/dazhongzong/agentflow/internal/billing"
 	"github.com/dazhongzong/agentflow/internal/gateway"
 	"github.com/dazhongzong/agentflow/internal/model"
-	"github.com/dazhongzong/agentflow/internal/quota"
 	"github.com/gin-gonic/gin"
 )
 
@@ -21,13 +21,17 @@ type streamLimits struct {
 	first, total, write time.Duration
 }
 
-func (api inferenceAPI) stream(c *gin.Context, call gateway.Call, actual *int) {
+func (api inferenceAPI) stream(c *gin.Context, call gateway.Call, accounting *requestAccounting) {
 	request := c.Request.Context()
 	controller := http.NewResponseController(c.Writer)
 	// The request body has reached EOF. A leftover read deadline would also
 	// time out net/http's disconnect detection during a long stream.
 	if err := controller.SetReadDeadline(time.Time{}); err != nil {
-		writeInferenceError(c, gateway.ErrUpstream)
+		if err := accounting.persist(); err != nil {
+			writeInferenceError(c, err)
+		} else {
+			writeInferenceError(c, gateway.ErrUpstream)
+		}
 		return
 	}
 	total, cancelTotal := context.WithTimeout(request, api.streamLimits.total)
@@ -37,45 +41,56 @@ func (api inferenceAPI) stream(c *gin.Context, call gateway.Call, actual *int) {
 	first := time.AfterFunc(api.streamLimits.first, func() { cancel(context.DeadlineExceeded) })
 	defer first.Stop()
 
-	*actual = quota.UnknownUsage
+	accounting.evidence = billing.Evidence{Kind: billing.Unknown}
 	stream, err := call.OpenStream(ctx)
 	if stream != nil {
 		defer func() { cancel(nil); _ = stream.Close() }()
 	}
-	if err != nil || stream == nil {
-		if stream == nil && knownNotExecuted(err) {
-			*actual = 0
+	defer accounting.cleanup()
+	fail := func(err error) {
+		if persistErr := accounting.persist(); persistErr != nil {
+			err = persistErr
 		}
 		api.streamFailure(c, ctx, err)
+	}
+	if err != nil || stream == nil {
+		if stream == nil && knownNotExecuted(err) {
+			accounting.evidence = billing.Evidence{Kind: billing.NotExecuted}
+		}
+		fail(err)
 		return
 	}
 	created := time.Now().Unix()
 	id := "chatcmpl-" + authRequestID(request)
 	var end model.StreamEnd
-	usage := quota.UnknownUsage
+	usage := billing.Evidence{Kind: billing.Unknown}
 	for {
 		chunk, err := stream.Recv(ctx)
 		if err != nil {
-			api.streamFailure(c, ctx, err)
+			fail(err)
 			return
 		}
 		if !end.Accept(chunk) {
-			api.streamFailure(c, ctx, gateway.ErrUpstream)
+			fail(gateway.ErrUpstream)
 			return
 		}
 		if chunk.Usage != nil {
-			usage = usageTokens(chunk.Usage)
+			usage = usageEvidence(chunk.Usage)
 		}
 		if chunk.Done {
-			*actual = usage
+			accounting.evidence = usage
+			if err := accounting.persist(); err != nil {
+				api.streamFailure(c, ctx, err)
+				return
+			}
 		}
 		frame, err := streamFrame(id, created, call, chunk)
 		if err != nil {
-			api.streamFailure(c, ctx, err)
+			fail(err)
 			return
 		}
 		if err := ctx.Err(); err != nil {
-			api.streamFailure(c, ctx, err)
+			fail(err)
 			return
 		}
 		if len(frame) == 0 {
@@ -86,7 +101,7 @@ func (api inferenceAPI) stream(c *gin.Context, call gateway.Call, actual *int) {
 				cancel(context.DeadlineExceeded)
 			}
 			if err := ctx.Err(); err != nil {
-				api.streamFailure(c, ctx, err)
+				fail(err)
 				return
 			}
 			c.Header("Content-Type", "text/event-stream")
@@ -97,7 +112,7 @@ func (api inferenceAPI) stream(c *gin.Context, call gateway.Call, actual *int) {
 				panic(abortInferenceStream{})
 			}
 			c.Writer.Header().Del("Content-Type")
-			api.streamFailure(c, ctx, err)
+			fail(err)
 			return
 		}
 		if chunk.Done {
@@ -179,11 +194,13 @@ func (api inferenceAPI) streamFailure(c *gin.Context, ctx context.Context, err e
 		return
 	}
 	mapped := gateway.ErrUpstream
-	if errors.Is(err, gateway.ErrUnavailable) {
+	if errors.Is(err, billing.ErrUnavailable) {
+		mapped = billing.ErrUnavailable
+	} else if errors.Is(err, gateway.ErrUnavailable) {
 		mapped = gateway.ErrUnavailable
 	}
-	if errors.Is(context.Cause(ctx), context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) ||
-		errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) {
+	if mapped != billing.ErrUnavailable && (errors.Is(context.Cause(ctx), context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) ||
+		errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded)) {
 		mapped = gateway.ErrTimeout
 	}
 	if !c.Writer.Written() {
@@ -193,6 +210,8 @@ func (api inferenceAPI) streamFailure(c *gin.Context, ctx context.Context, err e
 	code := "upstream_error"
 	if mapped == gateway.ErrTimeout {
 		code = "upstream_timeout"
+	} else if mapped == billing.ErrUnavailable {
+		code = "billing_unavailable"
 	}
 	frame, encodeErr := encodeSSE(gin.H{"error": gin.H{"message": mapped.Error(), "type": code, "code": code}})
 	if encodeErr != nil || api.writeSSE(c, ctx, frame) != nil {

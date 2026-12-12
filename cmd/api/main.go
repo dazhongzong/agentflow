@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/dazhongzong/agentflow/internal/auth"
+	"github.com/dazhongzong/agentflow/internal/billing"
 	"github.com/dazhongzong/agentflow/internal/config"
 	"github.com/dazhongzong/agentflow/internal/gateway"
 	"github.com/dazhongzong/agentflow/internal/httpapi"
@@ -112,7 +113,7 @@ func run(logger *slog.Logger) (err error) {
 	)
 	authService := auth.NewService(auth.NewPostgresStore(database.GORM))
 	httpapi.RegisterAuthRoutes(router, authService)
-	httpapi.RegisterInferenceRoutes(router, authService, gateway.NewService(models, 30*time.Second), limiter)
+	httpapi.RegisterInferenceRoutes(router, authService, gateway.NewService(models, 30*time.Second), limiter, billing.New(database.GORM))
 	server := &http.Server{
 		Handler:           router,
 		ReadHeaderTimeout: 5 * time.Second,

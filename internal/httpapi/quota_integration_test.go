@@ -50,11 +50,16 @@ func quotaFixture(t *testing.T, provider model.Provider, hook redis.Hook) (*http
 			t.Errorf("clean Redis quota keys: %v", err)
 		}
 	})
+	return newInferenceTestServer(t, provider, tenant, limiter, nil), observer, prefix
+}
+
+func newInferenceTestServer(t *testing.T, provider model.Provider, tenant string, limiter *quota.Limiter, budget budgetStore) *httptest.Server {
+	t.Helper()
 	api := inferenceAPI{
 		service: gateway.NewService(model.NewRegistry(map[string]model.Binding{
 			"mock": {Upstream: "mock-local", Provider: provider},
 		}, map[string][]string{tenant: {"mock"}}), time.Second),
-		limiter: limiter, readTimeout: time.Second,
+		limiter: limiter, budget: budget, readTimeout: time.Second,
 		streamLimits: streamLimits{first: time.Second, total: 10 * time.Second, write: time.Second},
 	}
 	router := NewRouter(slog.New(slog.NewTextHandler(io.Discard, nil)), &atomic.Bool{})
@@ -64,7 +69,7 @@ func quotaFixture(t *testing.T, provider model.Provider, hook redis.Hook) (*http
 	}, api.complete)
 	server := httptest.NewServer(router)
 	t.Cleanup(server.Close)
-	return server, observer, prefix
+	return server
 }
 
 const quotaRequest = "{\"model\":\"mock\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}]}"

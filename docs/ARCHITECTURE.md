@@ -8,8 +8,10 @@
 
 ## 模块与依赖
 
-- `cmd/api` 注入依赖并管理服务生命周期，`internal/config` 加载配置，`internal/platform/{db,redis,telemetry}` 提供基础设施。
-- `internal/httpapi` 处理协议、中间件及错误映射。`internal/{auth,model,gateway,ratelimit,billing}` 分别负责鉴权、模型适配与注册、推理编排、限流和计量账本。
+Go module 为 `github.com/dazhongzong/agentflow`。
+
+- `cmd/api` 注入依赖并管理服务生命周期，`internal/config` 加载配置，`internal/platform/{db,redis}` 提供基础设施。
+- `internal/httpapi` 处理协议、中间件及错误映射。`internal/{auth,model,gateway,routing,quota,billing}` 分别负责鉴权、模型适配与注册、推理编排、实例路由、租户配额和计量账本。
 - 业务接口放在消费方，模型适配器独立于 HTTP handler。服务负责业务，store 负责持久化，事务由用例拥有。避免全局单例、循环依赖和万能 repository。
 
 ## 推理调度边界
@@ -20,11 +22,11 @@
 
 ## Gateway 调用链
 
-1. 校验请求体上限、租户 Key 和模型访问权限，生成 request_id；客户端可提供受租户约束的幂等键，重复请求返回记录/冲突（不自动重放 SSE）。
-2. 按路由配置、候选副本健康和熔断状态做负载均衡。故障转移只在未输出且可安全重试时有限执行。按任务卡校验并预留租户配额与实例容量，PG 事务预留预算。拒绝则返回明确错误并释放已获得的预留。
+1. 网关生成 request_id，并校验请求体上限、租户 Key 和模型访问权限。配额与账本使用同租户的服务端请求 ID 保证内部操作幂等。外部 API 暂不接收客户端幂等键。
+2. 先由 Redis 原子准入租户配额，再以 PostgreSQL 短事务预留预算。预留确认后，按路由配置、健康和熔断状态分发并预留实例槽位。仅在未输出且明确未执行时允许有限故障转移。
 3. Provider Adapter 普通/流式调用，贯穿 context、上游连接池、首包及总时限；慢客户端有写超时/有界缓冲，禁止无限 goroutine。
-4. SSE 解析/转发：按事件边界处理，不按 TCP read 断言；支持 role/content/tool calls/usage/finish/[DONE] 子集。发送响应头前可返回 HTTP 错误，发送后用约定终止事件；流一旦输出不可透明重试。客户端断开取消上游，结算使用独立有界上下文。
-5. 使用上游权威 usage；缺失标记 unknown/pending，保留预留与估算证据，待对账，不声称精准。结算/释放有事务幂等及后台恢复，记录费率版本。Redis TPM 根据已知实际值修正，失败保守处理并记录。
+4. SSE 解析/转发：按事件边界处理，不按 TCP read 断言；支持 role、content、finish reason、usage 和 [DONE]。Tool Calling 暂未实现。发送响应头前可返回 HTTP 错误，发送后用约定终止事件；流一旦输出不可透明重试。客户端断开取消上游，结算使用独立有界上下文。
+5. 依据可信上游 usage 和不可变费率版本，普通响应及 SSE DONE 前持久化结算。用量未知或费用超出预留时保留冻结额与证据，交由本地 CLI 人工恢复和对账。Redis TPM 根据可信用量修正，未知时保留预估。
 6. 记录延迟（含 TTFT、总时延）、错误类别、token、并发、费用/状态，严禁记录密钥或默认记录 prompt 内容。
 
 ## AI 辅助治理（MVP 后）
