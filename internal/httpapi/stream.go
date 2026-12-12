@@ -108,12 +108,16 @@ func (api inferenceAPI) stream(c *gin.Context, call gateway.Call, accounting *re
 			c.Header("Cache-Control", "no-cache")
 		}
 		if err := api.writeSSE(c, ctx, frame); err != nil {
+			recordError(c, "write_error")
 			if c.Writer.Written() {
 				panic(abortInferenceStream{})
 			}
 			c.Writer.Header().Del("Content-Type")
 			fail(err)
 			return
+		}
+		if o := observed(request); o != nil && chunk.Content != "" && o.ttft == 0 {
+			o.ttft = time.Since(o.start)
 		}
 		if chunk.Done {
 			return
@@ -213,6 +217,7 @@ func (api inferenceAPI) streamFailure(c *gin.Context, ctx context.Context, err e
 	} else if mapped == billing.ErrUnavailable {
 		code = "billing_unavailable"
 	}
+	recordError(c, code)
 	frame, encodeErr := encodeSSE(gin.H{"error": gin.H{"message": mapped.Error(), "type": code, "code": code}})
 	if encodeErr != nil || api.writeSSE(c, ctx, frame) != nil {
 		panic(abortInferenceStream{})

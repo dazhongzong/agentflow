@@ -2,7 +2,6 @@ package httpapi
 
 import (
 	"context"
-	"log/slog"
 	"time"
 
 	"github.com/dazhongzong/agentflow/internal/billing"
@@ -28,8 +27,17 @@ func (a *requestAccounting) persist() error {
 	a.attempted = true
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(a.request), time.Second)
 	defer cancel()
-	if err := a.budget.Finish(ctx, a.tenant, a.id, a.evidence); err != nil {
-		slog.WarnContext(ctx, "billing settlement failed", "request_id", a.id)
+	started := time.Now()
+	err := a.budget.Finish(ctx, a.tenant, a.id, a.evidence)
+	if o := observed(ctx); o != nil {
+		o.finish = time.Since(started)
+		o.evidence = a.evidence
+		o.result = "acknowledged"
+		if err != nil {
+			o.result = "unknown"
+		}
+	}
+	if err != nil {
 		return billing.ErrUnavailable
 	}
 	return nil
