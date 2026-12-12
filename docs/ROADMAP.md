@@ -20,7 +20,7 @@ AgentFlow 以高并发 Go LLM 网关为核心。业务开发者通过统一 API 
 
 ## Gateway MVP 之后
 
-AF-08 已完成 Mock MVP 验收，真实 Provider 验证暂缓。[AI 原生流量治理实施方案（Mock 阶段冻结方案）](GOVERNANCE.md) 从实例遥测和版本化路由开始，通过 MCP 辅助诊断、评估、审批与效果验证。按 AF-09～13 逐卡交付与验收。
+AF-08 已完成 Mock MVP 验收，真实 Provider 验证暂缓。[AI 原生流量治理实施方案（Mock 阶段冻结方案）](GOVERNANCE.md) 从实例遥测和版本化路由开始，通过 MCP 辅助诊断、评估、审批与效果验证。AF-09～13 已完成单进程 Mock 验收。后续见[架构升级提案](UPGRADE.md)，任务顺序与验收门槛待审。
 
 自研 Agent Runtime 和 MiniLLM 均为可选项。Kubernetes 多副本及滚动部署以实测为准。模块职责与治理约束见[架构](ARCHITECTURE.md)。
 

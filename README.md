@@ -1,6 +1,6 @@
 # AgentFlow
 
-基于 Go 的高并发 LLM 网关与 AI 辅助自适应流量治理系统。Go module 为 `github.com/dazhongzong/agentflow`，进度见 [STATUS.md](STATUS.md)。
+基于 Go 的 LLM 网关与 AI 辅助流量治理项目。当前已验收单进程 Mock 链路，真实推理接入见[架构升级提案](docs/UPGRADE.md)。Go module 为 `github.com/dazhongzong/agentflow`，进度见 [STATUS.md](STATUS.md)。
 
 ## 本地启动
 
@@ -32,6 +32,6 @@ make build
 
 - [AF-08 Mock 验收与实测](docs/tasks/AF-08.md)提供 `make load`。它在独立 Compose 项目运行真实 HTTP/SSE 和账本一致性检查，不接受外部推理地址。`make check` 包含端到端验收。指标默认关闭，使用方法见[观测契约](docs/DATA_AND_API.md#af-08-mock-观测契约)。
 
-## Mock 流量治理（草稿）
+## Mock 流量治理（已验收）
 
 默认关闭。参见[治理方案与演练](docs/GOVERNANCE.md#6-实现与复核草稿)。用 `make governance-demo` 重放审批与回滚，用 `make isolation` 单独复测隔离开销。
