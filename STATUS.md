@@ -1,15 +1,16 @@
 # Project status
 
-Current: AF-15 / ACCEPTED
+Current: AF-16 / IN REVIEW
 Last accepted task: AF-15
 
 - 负责人已验收 [AF-15 本地 Qwen3-0.6B 推理](https://github.com/dazhongzong/agentflow/pull/19)，已合并至 main（`03edcc4`，[主线 CI](https://github.com/dazhongzong/agentflow/actions/runs/49110652913)）。[运行说明](README.md#可选的本地-qwen3-06b)。
-- AF-16 尚未授权，未启动。
+- [AF-16 双端点对照](README.md#双端点调权演示)待独立审查。AF-17 未启动。
 
 ## 非阻塞遗留风险
 
-- Qwen 仅支持显式授权的单进程单槽推理，冷启动计入超时。
-- [Mock 治理演练](docs/GOVERNANCE.md#ubuntu-2404-实测) 使用加速窗口与模拟审批，真实多端点治理及独立人员联合演练未测。
+- 常规 API 的 Qwen 仅支持显式授权的单进程单槽推理，冷启动计入超时。
+- [Mock 治理演练](docs/GOVERNANCE.md#ubuntu-2404-实测) 使用加速窗口与模拟审批，双 Qwen 也仅在本地模拟双人审批，未做独立人员联合演练。
+- AF-16 在 WSL2 复测时一笔账本预留与结算合计 202.42 ms，超过 100 ms 后整窗作废。同配置重测通过，抖动根因未确认。
 - 常规 PostgreSQL、Redis 平台及鉴权集成测试仍未启用 Race Detector，待验证 `PoolSize < MaxActiveConns` 的扩展容量。
 - Redis 错误诊断的脱敏粒度待完善。
 - WSL2 压测中测到 Redis 回拨最高 8.234 秒和 503，根因未定。TTL 测试修复后通过 25/25。AF-06 对保留水位内回拨拒绝准入。前跳及 Redis 状态丢失仍可能提前释放或重置配额，部署要求 Redis 单写主节点、noeviction 与持久化，固定拓扑下按实例静态分配容量。详见 [AF-06 任务卡](docs/tasks/AF-06.md)。API Key 缓存延后。

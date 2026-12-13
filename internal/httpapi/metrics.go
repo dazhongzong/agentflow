@@ -19,7 +19,7 @@ import (
 // Metrics owns a private registry. No tenant, credential, body, raw path or
 // request identifier is ever used as a label.
 type Metrics struct {
-	OnChat                    func(routing.Trace, string, string, time.Duration, time.Duration, time.Duration, time.Duration, time.Duration, bool)
+	OnChat, OnQwen            func(routing.Trace, string, string, time.Duration, time.Duration, time.Duration, time.Duration, time.Duration, bool)
 	registry                  *prometheus.Registry
 	attempts                  *prometheus.CounterVec
 	timing                    *prometheus.HistogramVec

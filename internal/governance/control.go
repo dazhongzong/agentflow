@@ -70,7 +70,8 @@ func (s *Service) Sync(ctx context.Context) error {
 		return Denied
 	}
 	cur := s.Pool.Snapshot()
-	if len(cur.Instances) != 2 || cur.Instances[0].ID != "mock-a" || cur.Instances[1].ID != "mock-b" || cur.Version > v {
+	aID, bID := s.endpoints()
+	if len(cur.Instances) != 2 || cur.Instances[0].ID != aID || cur.Instances[1].ID != bID || cur.Version > v {
 		return Denied
 	}
 	if cur.Version == v {
@@ -79,7 +80,7 @@ func (s *Service) Sync(ctx context.Context) error {
 		}
 		return nil
 	}
-	return s.Pool.Apply(v, map[string]int{"mock-a": a, "mock-b": b})
+	return s.Pool.Apply(v, map[string]int{aID: a, bID: b})
 }
 func (s *Service) Run(ctx context.Context) {
 	tick := time.NewTicker(2 * time.Second)
@@ -214,7 +215,7 @@ func (s *Service) Do(ctx context.Context, token, action string, in Input) (reply
 		if tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM route_changes WHERE applied=$1 AND NOT recovery AND NOT rollback AND coalesce(verification->>'Result','')!='improved')", base).Scan(&pending) != nil || pending {
 			return false
 		}
-		return e.ID == r.Evidence.ID && safe(r.Route, e, a, b, now)
+		return e.QwenDemo == s.qwenDemo && e.ID == r.Evidence.ID && safe(r.Route, e, a, b, now)
 	}
 	var change Change
 	var proposer string

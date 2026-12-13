@@ -1,0 +1,287 @@
+//go:build integration
+
+package governance
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/dazhongzong/agentflow/internal/auth"
+	"github.com/dazhongzong/agentflow/internal/billing"
+	"github.com/dazhongzong/agentflow/internal/config"
+	"github.com/dazhongzong/agentflow/internal/gateway"
+	"github.com/dazhongzong/agentflow/internal/httpapi"
+	"github.com/dazhongzong/agentflow/internal/model"
+	"github.com/dazhongzong/agentflow/internal/platform/db"
+	"github.com/dazhongzong/agentflow/internal/platform/redis"
+	"github.com/dazhongzong/agentflow/internal/quota"
+	"github.com/dazhongzong/agentflow/internal/qwen"
+	"github.com/dazhongzong/agentflow/internal/routing"
+)
+
+// Inject only on the SSE path, never on probes. The fault stays on for
+// baseline, candidate and rollback. The provider still generates every token.
+type slowEndpoint struct{ *qwen.Resident }
+
+func (p slowEndpoint) OpenStream(ctx context.Context, r model.CompletionRequest) (model.Stream, error) {
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-time.After(750 * time.Millisecond):
+		return p.Resident.OpenStream(ctx, r)
+	}
+}
+
+func TestQwenPair(t *testing.T) {
+	if os.Getenv("AF_TEST_QWEN_PAIR") != "1" {
+		t.Skip("make qwen-pair")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 180*time.Second)
+	defer cancel()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg, err := config.Load()
+	check(err)
+	pg, rd := os.Getenv("AF_POSTGRES_PORT"), os.Getenv("AF_REDIS_PORT")
+	if !strings.HasPrefix(os.Getenv("AF_TEST_COMPOSE_PROJECT"), "agentflow-af01c-") || pg == "" || rd == "" || !strings.HasSuffix(strings.SplitN(cfg.Database.URL, "?", 2)[0], "@127.0.0.1:"+pg+"/agentflow") || os.Getenv("AF_REDIS_ADDR") != "127.0.0.1:"+rd {
+		t.Fatal("requires disposable Compose project")
+	}
+	d, err := db.Open(ctx, cfg.Database)
+	check(err)
+	defer d.SQL.Close()
+	cache, err := redis.Open(ctx, cfg.Redis)
+	check(err)
+	defer cache.Close()
+	limiter, err := quota.New(cache.Redis, quota.Limits{RPM: 60, TPM: 20000, Inflight: 1})
+	check(err)
+	users := auth.NewService(auth.NewPostgresStore(d.GORM))
+	user := func() auth.IssuedOperator {
+		u, err := users.Bootstrap(ctx, strings.ToLower(rand.Text()), rand.Text(), time.Hour)
+		check(err)
+		return u
+	}
+	proposer, human := user(), user()
+	actor, err := users.AuthenticateOperator(ctx, proposer.Credential, proposer.TenantID)
+	check(err)
+	key, err := users.Issue(ctx, actor, []string{auth.ScopeChat}, time.Hour, rand.Text())
+	check(err)
+	tenant := proposer.TenantID
+	ledger := billing.New(d.GORM)
+	_, err = ledger.OpenAccount(ctx, tenant, 100000)
+	check(err)
+	_, delegate, err := Enroll(ctx, d.SQL, proposer.UserID, "propose")
+	check(err)
+	_, _, err = Enroll(ctx, d.SQL, human.UserID, "approve")
+	check(err)
+	_, err = d.SQL.ExecContext(ctx, "INSERT INTO route_versions(version,a,b) VALUES(1,2,1)")
+	check(err)
+
+	provider, err := qwen.New(os.Getenv("AF_QWEN_PYTHON"), os.Getenv("AF_QWEN_DIR"))
+	check(err)
+	a, err := provider.Start(ctx)
+	check(err)
+	defer a.Close()
+	b, err := provider.Start(ctx)
+	check(err)
+	defer b.Close()
+	pool, err := routing.New([]routing.Endpoint{
+		{ID: "qwen-a", Weight: 2, Capacity: 1, Provider: slowEndpoint{a}, Probe: a.Probe},
+		{ID: "qwen-b", Weight: 1, Capacity: 1, Provider: b, Probe: b.Probe},
+	}, routing.Weighted, nil)
+	check(err)
+	probe, stop := context.WithCancel(ctx)
+	defer stop()
+	go pool.Probe(probe)
+	s := Service{DB: d.SQL, Pool: pool, Recorder: Recorder{qwenDemo: true}}
+	check(s.Sync(ctx))
+	metrics := httpapi.NewMetrics(d.SQL)
+	metrics.OnQwen = func(trace routing.Trace, mode, outcome string, ttft, total, ledger, admit, write time.Duration, cleanupFailed bool) {
+		s.Record(trace, mode, outcome, ttft, total, ledger, admit, write, cleanupFailed)
+		if cleanupFailed || outcome != "ok" || ledger > 100*time.Millisecond || admit > 50*time.Millisecond || write > 50*time.Millisecond {
+			t.Logf("v%d outcome=%s cleanupFailed=%t ledger=%s admit=%s write=%s", trace.Version, outcome, cleanupFailed, ledger, admit, write)
+		}
+	}
+	router := httpapi.NewObservedRouter(slog.New(slog.DiscardHandler), new(atomic.Bool), metrics)
+	s.Register(router)
+	registry := model.NewRegistry(map[string]model.Binding{model.QwenID: {Upstream: model.QwenID, Provider: pool}}, map[string][]string{tenant: {model.QwenID}})
+	httpapi.RegisterInferenceRoutes(router, users, gateway.NewService(registry, 30*time.Second), limiter, ledger)
+	host := httptest.NewServer(router)
+	defer host.Close()
+	addr := strings.TrimPrefix(host.URL, "http://")
+	call := func(token, action string, in Input) Reply {
+		t.Helper()
+		r, err := Call(ctx, addr, token, action, in)
+		if err != nil {
+			t.Fatalf("%s: %v", action, err)
+		}
+		return r
+	}
+	for {
+		instances := pool.Snapshot().Instances
+		if !instances[0].LastProbe.IsZero() && !instances[1].LastProbe.IsZero() {
+			break
+		}
+		check(ctx.Err())
+		time.Sleep(time.Millisecond)
+	}
+	var spent, tokens int
+	infer := func() {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, "POST", host.URL+"/v1/chat/completions", strings.NewReader(`{"model":"qwen3-0.6b","stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"Repeat exactly this word: Hello"}]}`))
+		check(err)
+		req.Header.Set("Authorization", "Bearer "+key.Secret)
+		req.Header.Set("Content-Type", "application/json")
+		res, err := host.Client().Do(req)
+		check(err)
+		defer res.Body.Close()
+		if res.StatusCode != 200 {
+			var problem struct{ Error struct{ Code string } }
+			check(json.NewDecoder(res.Body).Decode(&problem))
+			t.Fatalf("inference %d %s", res.StatusCode, problem.Error.Code)
+		}
+		stream := model.NewSSEStream(res.Body)
+		var end model.StreamEnd
+		var answer string
+		var usage *model.Usage
+		for {
+			chunk, err := stream.Recv(ctx)
+			check(err)
+			if !end.Accept(chunk) {
+				t.Fatal("invalid stream")
+			}
+			answer += chunk.Content
+			if chunk.Usage != nil {
+				usage = chunk.Usage
+			}
+			if chunk.Done {
+				break
+			}
+		}
+		if strings.TrimSpace(answer) == "" || usage == nil || usage.PromptTokens < 1 || usage.PromptTokens > 256 || usage.CompletionTokens < 1 || usage.CompletionTokens > 32 || usage.TotalTokens != usage.PromptTokens+usage.CompletionTokens {
+			t.Fatal("invalid Qwen output")
+		}
+		if tokens == 0 {
+			t.Logf("answer=%q input=%d output=%d", answer, usage.PromptTokens, usage.CompletionTokens)
+		}
+		cost := 2*usage.PromptTokens + 8*usage.CompletionTokens
+		var valid bool
+		check(d.SQL.QueryRowContext(ctx, `SELECT count(*)=1 FROM requests q JOIN reservations r USING(tenant_id,request_id)
+ JOIN usage_records u USING(tenant_id,request_id) JOIN ledger_entries l USING(tenant_id,request_id)
+ WHERE q.tenant_id=$1 AND q.request_id=$2 AND q.model='qwen3-0.6b' AND q.price_version='qwen3-local-v1'
+ AND r.state='settled' AND r.amount=768 AND r.charge=$3 AND l.kind='settle' AND l.spent_delta=$3
+ AND u.source='provider' AND u.input_tokens=$4 AND u.output_tokens=$5`, tenant, res.Header.Get("X-Request-ID"), cost, usage.PromptTokens, usage.CompletionTokens).Scan(&valid))
+		if !valid {
+			t.Fatal("request ledger mismatch")
+		}
+		tokens += usage.TotalTokens
+		spent += cost
+	}
+	sample := func() {
+		snap := pool.Snapshot()
+		now := time.Now()
+		s.sample(now, snap)
+		for _, x := range snap.Instances {
+			if !x.Healthy || x.Open || x.HalfOpen || x.Trial || now.Sub(x.LastProbe) > 12*time.Second {
+				t.Logf("invalid probe: %+v", x)
+			}
+		}
+	}
+	measure := func(version int64, first int) Evidence {
+		t.Helper()
+		snap := pool.Snapshot()
+		if snap.Version != version || snap.Draining != 0 {
+			t.Fatal("version not effective")
+		}
+		s.sample(time.Now(), snap)
+		for range 2 {
+			start := time.Now()
+			for i := range 6 {
+				if i != 0 {
+					sample()
+				}
+				infer()
+				next := start.Add(time.Duration(i+1) * 2 * time.Second)
+				if time.Until(next) <= 0 {
+					t.Fatal("request exceeded fixed arrival interval")
+				}
+				time.Sleep(time.Until(next))
+			}
+			sample()
+			w := s.read().Windows[1]
+			t.Logf("v%d A:B=%d:%d upstream P95 bins(ms)=%d:%d TTFT mean=%.2fms occupied=%.1f%%/%.1f%% invalid=%t", version, w.A.Primary, w.B.Primary, w.A.FirstP95MS, w.B.FirstP95MS, w.TTFTMS/6, w.A.HeldMS/120, w.B.HeldMS/120, w.Invalid)
+			if w.Invalid || w.A.Primary != first || w.B.Primary != 6-first {
+				t.Fatalf("invalid window: elapsed=%s requests=%d errors=%d ttftCount=%d", w.End.Sub(start), w.Requests, w.Errors, w.TTFTCount)
+			}
+		}
+		e := call(delegate, "compare_instances", Input{}).Evidence
+		if !fresh(e, time.Now()) || e.Version != version {
+			t.Fatal("invalid evidence")
+		}
+		return e
+	}
+	publish := func(e Evidence, weight int, rollback bool) Input {
+		in := Input{Base: e.Version, A: weight, B: 1, Evidence: e.ID, Nonce: rand.Text(), Rollback: rollback}
+		if r := call(delegate, "evaluate_weights", in); !r.Allowed {
+			t.Fatal(r.Reason)
+		}
+		id := Input{ID: call(delegate, "submit_proposal", in).Change.ID}
+		if _, err := Call(ctx, addr, delegate, "approve", id); err == nil {
+			t.Fatal("delegation approved its own proposal")
+		}
+		call(human.Credential, "approve", id)
+		result := call(human.Credential, "apply", id)
+		check(s.Sync(ctx))
+		t.Logf("change=%s target=v%d rollback=%t", id.ID, result.Target, rollback)
+		return id
+	}
+	baseline := measure(1, 4)
+	change := publish(baseline, 1, false)
+	candidate := measure(2, 3)
+	report := call(human.Credential, "verify", change)
+	var verdict struct{ Result string }
+	check(json.Unmarshal(report.Change.Verification, &verdict))
+	t.Log("verification", verdict.Result)
+	publish(candidate, 2, true)
+	restored := measure(3, 4)
+	mean := func(e Evidence) float64 { return (e.Windows[0].TTFTMS + e.Windows[1].TTFTMS) / 12 }
+	t.Logf("gateway mean TTFT(ms) baseline=%.2f adjusted=%.2f restored=%.2f", mean(baseline), mean(candidate), mean(restored))
+	var valid bool
+	check(d.SQL.QueryRowContext(ctx, `SELECT held=0 AND spent=$2 AND available=initial-spent
+ AND (SELECT count(*) FROM requests WHERE tenant_id=$1)=36
+ AND (SELECT count(*) FROM route_audit WHERE action='apply')=2
+ AND (SELECT count(*) FROM route_audit WHERE action='approve')=2
+ AND (SELECT count(*) FROM route_audit WHERE action='verify')=1 FROM accounts WHERE tenant_id=$1`, tenant, spent).Scan(&valid))
+	prefix := "af:quota:{" + tenant + "}:"
+	counters, err := cache.Redis.HGetAll(ctx, prefix+"windows").Result()
+	check(err)
+	var rpm, tpm int
+	for k, v := range counters {
+		if k != "clock" {
+			var n, p int
+			_, err := fmt.Sscanf(v, "%d:%d", &n, &p)
+			check(err)
+			rpm += n
+			tpm += p
+		}
+	}
+	n, err := cache.Redis.ZCard(ctx, prefix+"inflight").Result()
+	check(err)
+	if !valid || n != 0 || rpm != 36 || tpm != tokens {
+		t.Fatal("audit, account or quota mismatch")
+	}
+	t.Logf("settled=%d tokens=%d spent=%d held=0 inflight=0", rpm, tokens, spent)
+}
