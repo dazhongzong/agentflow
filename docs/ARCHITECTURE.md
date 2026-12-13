@@ -1,10 +1,12 @@
-# Architecture
+# AgentFlow 架构
+
+[双端点演示架构图](../README.md#架构图) · [常规服务入口](../cmd/api/main.go) · [联合演示入口](../internal/governance/review_integration_test.go)
 
 ## 模块化单体
 
 - 数据面处理推理、模型路由、额度与账本，读取已生效配置。控制面管理配置、可观测性和流量治理。遥测采集不得阻塞推理，MCP Server 和 AI 客户端不进入推理关键路径，也不参与推理就绪判定。
 - 外部推理和内部管理使用独立鉴权，见[数据与 API](DATA_AND_API.md)。治理客户端经网关调用模型时，使用独立最小权限身份、预算和并发额度。
-- PostgreSQL 是业务数据最终事实来源，Redis 负责缓存、限流和并发协调。技术选型和部署约束见 [ADR-0001](adr/0001-initial-decisions.md)。
+- PostgreSQL 是业务数据最终事实来源，Redis 负责租户 RPM、TPM 和并发准入。技术选型和部署约束见 [ADR-0001](adr/0001-initial-decisions.md)。
 
 ## 模块与依赖
 
@@ -16,9 +18,9 @@ Go module 为 `github.com/dazhongzong/agentflow`。
 
 ## 推理调度边界
 
-网关负责准入和实例级分发。Model Server（推理引擎）负责实例内部排队、Continuous Batching 与 GPU 调度。实时推理通过 HTTP/SSE 直连实例，不经过 MQ。等待必须有界，MVP 网关遇到满载立即拒绝。实例容量与租户配额分别见 [AF-05](tasks/AF-05.md) 和 [AF-06](tasks/AF-06.md)。
+常规服务按租户授权模型。Mock 使用实例池，可选的本地 Qwen 通过 CPU 子进程处理请求，单进程单槽，冷启动计入超时。双 Qwen 常驻进程只在[隔离演示](../internal/governance/pair_integration_test.go)装配。演示复用 HTTP 推理接口、Redis 准入和 PostgreSQL 账本，使用测试服务器承载回环请求。
 
-网关有界等待队列、Redis Streams/Outbox 与 GPU 负载感知路由仅留待评估，不纳入 MVP。
+网关只在可用实例中分流，容量耗尽时拒绝请求。实例容量与租户配额分别见 [AF-05](tasks/AF-05.md) 和 [AF-06](tasks/AF-06.md)。
 
 ## Gateway 调用链
 
@@ -29,12 +31,16 @@ Go module 为 `github.com/dazhongzong/agentflow`。
 5. 依据可信上游 usage 和不可变费率版本，普通响应及 SSE DONE 前持久化结算。用量未知或费用超出预留时保留冻结额与证据，交由本地 CLI 人工恢复和对账。Redis TPM 根据可信用量修正，未知时保留预估。
 6. 记录延迟（含 TTFT、总时延）、错误类别、token、并发、费用/状态，严禁记录密钥或默认记录 prompt 内容。
 
-## AI 辅助治理（MVP 后）
+## AI 辅助治理
 
 1. MCP Server 对现有 AI 客户端提供经权限过滤的指标、业务上下文与路由配置。客户端提交有证据、作用域和基线版本的提案。
-2. Go 对照现行配置评估影响，评估不修改生效配置。执行前重新校验权限、审批和基线版本。一次性人工审批绑定操作者、资源范围、规范化变更及有效期。基线变化后重新评估与审批。
+2. Go 对照现行配置评估影响，评估不修改生效配置。执行前重新校验权限、审批和基线版本。提案人不能自批，审批与执行分别确认。基线变化后重新评估与审批。
 3. Go 记录配置版本、审批和执行结果。用相同指标验证实际效果，需要回滚时按受控流程恢复已知版本并记入审计。
 
-工具默认只读，按白名单开放并校验参数，限制调用资源，禁止任意 shell。指标、日志及工具结果视为不可信数据，保护密钥、敏感正文和租户边界。出站连接校验地址白名单、重定向、DNS 和出站策略。
+### 联合演示的权限边界
 
-MCP 契约、审批界面与异步方案随 MVP 后范围冻结。可靠异步执行按实际需求评估，设计覆盖幂等、重试和恢复。
+- [MCP 进程](../cmd/mcp)使用提案委托。`get_route` 和 `compare_instances` 读取版本与窗口，`evaluate_weights` 评估候选权重，`submit_proposal` 写入提案，`get_change` 回读结果。没有审批、执行或任意命令工具。
+- [独立控制终端](../cmd/govern)由人操作。普通调权需要两窗有效证据，等待期间暂停业务流量，证据继续计时。证据过期须重新采样，旧提案不能沿用。执行结果不明时先按 ID 查询。
+- [治理服务](../internal/governance/control.go)负责复核与审计。联合演示同步权重后在相同注入条件下复测，人工验证，再由 Agent 解释结果。恢复原权重需针对新版本另提回滚并走审批流程。
+
+隔离依赖可信的同机环境和独立凭证。不要把控制终端或审批凭证授予 Agent。详见[操作顺序与超时处理](../README.md#agent-与人工联合调权)。

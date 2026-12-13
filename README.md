@@ -1,8 +1,76 @@
 # AgentFlow
 
-AgentFlow 是用 Go 构建的 AI 推理流量治理网关，支持多租户、Token 计量、模拟预算、Mock 治理和可选的本地 Qwen3-0.6B 推理。
+[![CI](https://github.com/dazhongzong/agentflow/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/dazhongzong/agentflow/actions/workflows/ci.yml)
 
-[后续演示](docs/ROADMAP.md)将展示同一模型的一个端点变慢时，Agent 如何协助人判断是否调权，并验证调整效果。
+用 Go 构建的多租户 AI 推理网关。网关按租户限制请求、Token 和并发，按实例健康与权重分流，并用 PostgreSQL 账本管理模拟预算。
+
+**同一个模型有两个端点，A 变慢时，应该把多少流量交给 B？** 外部 Agent 通过 MCP 查看分流、首内容延迟和剩余容量，引用两窗证据提出调权建议。独立审批人在终端批准并执行，Go 复核权限和版本。Agent 再读取复测结果，解释用户等待是否改善以及是否值得回滚。
+
+[快速体验](#快速体验) · [实测结果](#一次真实调权) · [架构图](#架构图) · [运行常规服务](#本地启动) · [代码导航](#代码导航)
+
+## 快速体验
+
+在 Linux 或 WSL 的 Bash 中准备 Go 1.27.4、GNU Make、C 编译器（Race Detector）、可用的 Docker 和 Compose v2。首次运行需拉取依赖及镜像。
+
+```bash
+git clone https://github.com/dazhongzong/agentflow.git
+cd agentflow
+make governance-demo
+```
+
+默认用 Mock 回放延迟和时间窗口，无需模型权重、API Key 或人工输入。脚本创建临时 PostgreSQL、Redis 和随机端口，退出时清理。脚本验证提案、审批、调权与回滚。查看日志中的分流和 TTFT，检查 `internal/governance` 测试输出 `PASS` 且命令成功退出。详见 [Mock 演练记录](docs/GOVERNANCE.md#ubuntu-2404-实测)。
+
+| 想验证什么 | 入口 | 需要准备 |
+| --- | --- | --- |
+| 拒批后无法执行、回滚受控 | `make governance-demo` | 两个模拟身份，由脚本驱动 |
+| 真实推理下的分流与恢复 | [`make qwen-pair`](#双端点调权演示) | [本地 Qwen 环境](#可选的本地-qwen3-06b)，两个 CPU 进程，自动操作 |
+| Agent 能否根据证据提案并复核 | [`make agent-demo`](#agent-与人工联合调权) | 同上，另需可信的 MCP 客户端和独立审批人，预留约 20 分钟 |
+
+三个入口都自建隔离环境，无需先启动常规服务。真实推理请在空闲机器上单独运行。
+
+## 一次真实调权
+
+[PR #22 的联合演示记录](https://github.com/dazhongzong/agentflow/pull/22)中，两个本地 Qwen3-0.6B 进程加载相同权重。全程给 A 的 SSE 请求额外注入 750 ms 等待。首次只有一窗证据，Agent 等到第二窗结束才提交提案。负责人批准、执行并验证后，Agent 回读确认目标版本与生效版本均为 v2。
+
+| 每阶段两窗，共 12 笔 | v1 · 权重 2∶1 | v2 · 权重 1∶1 |
+| --- | ---: | ---: |
+| A / B 首选次数 | 8 / 4 | 6 / 6 |
+| 网关平均首内容等待（TTFT） | 811.8 ms | 654.3 ms |
+| A / B 单槽占用率（按 24 秒） | 54% / 16% | 40% / 21% |
+| 错误数 | 0 | 0 |
+
+均分后，较少请求走慢端，B 的占用率上升，平均等待缩短。这次建议保留均分。样本小且延迟由人为注入，结果只说明该条件下的流量转移效果，无法推断模型加速或生产吞吐。首次与测试并行时有请求超过 2 秒，整窗作废，上表来自单独重测。此次未做真人回滚。
+
+## 架构图
+
+下图对应[双端点演示的实际装配](internal/governance/pair_integration_test.go)。常规 [API](cmd/api/main.go) 的可选 Qwen 走单进程单槽路径，治理接口默认关闭，`AF_GOVERNANCE=single-mock` 只管理 Mock 池。
+
+```mermaid
+flowchart TB
+  subgraph data["推理请求"]
+    client["租户客户端"] --> api["Go HTTP API · 业务 Key 与模型权限"]
+    api --> quota["Redis · RPM / TPM / 并发准入"]
+    quota --> ledger["模拟预算预留"]
+    ledger --> pool["路由池 · 健康 / 权重 / 槽位"]
+    pool --> a["Qwen A · 注入等待"]
+    pool --> b["Qwen B"]
+    a --> usage["按可信用量结算"]
+    b --> usage
+  end
+  pg[("PostgreSQL · 账本 / 证据 / 版本 / 审计")]
+  ledger --> pg
+  usage --> pg
+  subgraph control["治理操作"]
+    agent["外部 Agent"] -->|stdio| mcp["MCP · 查询 / 评估 / 提案"]
+    human["独立审批人"] --> cli["govern · 审批 / 执行 / 验证"]
+    mcp --> admin["Go 管理接口"]
+    cli --> admin
+  end
+  admin --> pg
+  pg -->|治理服务同步路由版本| pool
+```
+
+Agent 不在推理请求路径上。提案不会直接改变路由，回滚也须重新审批。若推理结果未知，网关保留预算预留，等待可信证据对账，禁止自动退款或重发。详见[调用链与权限边界](docs/ARCHITECTURE.md)。
 
 ## 本地启动
 
@@ -23,7 +91,7 @@ make build
 ./bin/agentflow-api
 ```
 
-用 `docker compose -f deploy/compose/compose.yml stop postgres redis` 停止服务并保留数据卷。复用 PostgreSQL 卷时使用初始化该卷的密码。
+在另一终端运行 `curl -i http://127.0.0.1:8080/readyz`，默认配置下就绪应返回 HTTP 200。就绪检查不代表已开通租户或加载模型。用 Ctrl+C 停止 API，再用 `docker compose -f deploy/compose/compose.yml stop postgres redis` 停止服务并保留数据卷。复用 PostgreSQL 卷时使用初始化该卷的密码。
 
 `make migrate-up` 应用 `migrations/` 中的 SQL。用 `./bin/agentflow-migrate version` 查询版本，`./bin/agentflow-migrate down` 回退一个版本。迁移仅依赖 PostgreSQL，空目录在无已应用版本时只初始化迁移元数据并正常退出。遇到 dirty 状态先核对数据库和 SQL。
 
@@ -49,7 +117,7 @@ make qwen
 
 ### Agent 与人工联合调权
 
-在有独立控制终端的 Linux/WSL 上沿用双端点环境变量，运行 `make agent-demo`。这是约 20 分钟的隔离会话，启动临时数据库、两个真实 Qwen 进程和本地网关。Qwen 承载业务流量，分析由支持 stdio MCP 的外部 Agent 完成。全程保持 A 的 750 ms 注入，窗口间暂停业务请求，健康检查继续。
+在有独立控制终端的 Linux/WSL 上沿用双端点环境变量，运行 `make agent-demo`。这是约 20 分钟的隔离会话，启动临时数据库、两个真实 Qwen 进程和本地网关。Qwen 承载业务流量，分析由支持 stdio MCP 的外部 Agent 完成。这里依赖同机可信环境，工具权限不能隔离同一系统用户下的恶意进程。全程保持 A 的 750 ms 注入，窗口间暂停业务请求，健康检查继续。
 
 1. 审批人在本机终端保留控制权。把屏幕上的 `MCP stdio` 路径设为同一 Linux 环境下可信客户端的启动命令，无参数。临时启动器只带提案委托，不要复制内容、上传或交给不可信程序。Agent 只使用这五个 MCP 工具，不授予终端或审批凭证。
 2. 等待 `Ready v1`，给 Agent 下达下面的任务。核对返回的提案 ID、证据、基线和影响。终端输入 `approve ID` 或 `reject ID`，按提示再次输入完整命令确认。批准后单独输入 `apply ID` 并确认。拒绝后原提案不可执行。
@@ -63,4 +131,15 @@ make qwen
 - `make check` 验证 Mock 与基础契约，不依赖 Python。只按变更风险选用专项测试。
 - `make governance-demo` 演示[调权与回滚](docs/GOVERNANCE.md)。`make attribution` 和 `make load` 用于[账本与网关实测](docs/tasks/AF-14.md)。
 
-[状态](STATUS.md) · [路线](docs/ROADMAP.md) · [接口和计量](docs/DATA_AND_API.md) · [架构](docs/ARCHITECTURE.md)。开源许可证待定。
+## 代码导航
+
+| 关注点 | 从这里读起 |
+| --- | --- |
+| 请求与流式响应 | [HTTP 接口](internal/httpapi) → [推理编排](internal/gateway) → [实例调度](internal/routing) |
+| 租户隔离和预算 | [鉴权](internal/auth) · [配额](internal/quota) · [账本](internal/billing) · [数据库迁移](migrations) · [接口与计量契约](docs/DATA_AND_API.md) |
+| Agent 能做什么 | [MCP 工具](cmd/mcp) · [人工操作](cmd/govern) · [治理校验](internal/governance) |
+| 如何复现 | [Makefile](Makefile) · [隔离环境脚本](scripts/smoke.sh) · [集成测试](tests/integration) · [演示索引](docs/ROADMAP.md) |
+
+[验收状态与已知风险](STATUS.md) · [验证范围](docs/TESTING.md) · [升级说明](docs/UPGRADE.md)
+
+项目许可证待负责人确认。仓库不附带模型权重，第三方组件和模型各自适用其原有许可。
