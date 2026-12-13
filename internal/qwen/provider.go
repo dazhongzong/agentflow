@@ -42,17 +42,22 @@ func New(python, dir string) (*Provider, error) {
 }
 
 type event struct {
-	Prompt, Output int
-	Text, Finish   string
-	Rejected       bool
+	Prompt, Output  int
+	Text, Finish    string
+	Rejected, Ready bool
 }
 type stream struct {
-	cmd            *exec.Cmd
+	release        func(bool)
 	lines          *bufio.Scanner
-	slot           chan struct{}
 	once           sync.Once
 	prompt         int
 	finished, done bool
+}
+
+func (p *Provider) command(ctx context.Context) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, p.python, "-I", "-c", worker, p.dir, strconv.Itoa(model.QwenInput), strconv.Itoa(model.QwenOutput))
+	cmd.Env = []string{"HF_HUB_OFFLINE=1", "CUDA_VISIBLE_DEVICES=", "TOKENIZERS_PARALLELISM=false", "PATH=/usr/bin:/bin"}
+	return cmd
 }
 
 func (p *Provider) OpenStream(ctx context.Context, r model.CompletionRequest) (model.Stream, error) {
@@ -66,8 +71,7 @@ func (p *Provider) OpenStream(ctx context.Context, r model.CompletionRequest) (m
 		<-p.slot
 		return nil, model.ErrNotExecuted
 	}
-	cmd := exec.CommandContext(ctx, p.python, "-I", "-c", worker, p.dir, strconv.Itoa(model.QwenInput), strconv.Itoa(model.QwenOutput))
-	cmd.Env = []string{"HF_HUB_OFFLINE=1", "CUDA_VISIBLE_DEVICES=", "TOKENIZERS_PARALLELISM=false", "PATH=/usr/bin:/bin"}
+	cmd := p.command(ctx)
 	cmd.Stdin = bytes.NewReader(body)
 	out, err := cmd.StdoutPipe()
 	if err != nil {
@@ -78,7 +82,14 @@ func (p *Provider) OpenStream(ctx context.Context, r model.CompletionRequest) (m
 		<-p.slot
 		return nil, model.ErrNotExecuted
 	}
-	s := &stream{cmd: cmd, slot: p.slot, lines: bufio.NewScanner(out)}
+	return open(bufio.NewScanner(out), func(bool) {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		<-p.slot
+	})
+}
+func open(lines *bufio.Scanner, release func(bool)) (model.Stream, error) {
+	s := &stream{lines: lines, release: release}
 	e, err := s.read()
 	if err != nil || e.Prompt < 1 || e.Prompt > model.QwenInput {
 		s.Close()
@@ -101,9 +112,7 @@ func (s *stream) read() (event, error) {
 
 func (s *stream) Close() error {
 	s.once.Do(func() {
-		_ = s.cmd.Process.Kill()
-		_ = s.cmd.Wait()
-		<-s.slot
+		s.release(false)
 	})
 	return nil
 }
@@ -133,12 +142,15 @@ func (s *stream) Recv(ctx context.Context) (model.Chunk, error) {
 	}
 	// Reap the worker before the gateway can flush DONE. A sequential
 	// request must not race a previous worker still holding the CPU slot.
-	s.Close()
+	s.once.Do(func() { s.release(true) })
 	s.finished = true
 	return model.Chunk{FinishReason: e.Finish, Usage: &model.Usage{PromptTokens: s.prompt, CompletionTokens: e.Output, TotalTokens: s.prompt + e.Output}}, nil
 }
 
 func (p *Provider) Complete(ctx context.Context, r model.CompletionRequest) (model.CompletionResponse, error) {
+	return complete(ctx, p, r)
+}
+func complete(ctx context.Context, p model.StreamingProvider, r model.CompletionRequest) (model.CompletionResponse, error) {
 	s, err := p.OpenStream(ctx, r)
 	if err != nil {
 		return model.CompletionResponse{}, err

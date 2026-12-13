@@ -101,8 +101,12 @@ func accessLog(logger *slog.Logger, m *Metrics) gin.HandlerFunc {
 }
 
 func (m *Metrics) record(o *observation, status int, elapsed time.Duration) {
-	if m.OnChat != nil && !o.localQwen {
-		m.OnChat(o.route, o.mode, o.outcome, o.ttft, elapsed, o.reserve+o.finish, o.admit, o.write, o.quotaFailed)
+	record := m.OnChat
+	if o.localQwen {
+		record = m.OnQwen
+	}
+	if record != nil {
+		record(o.route, o.mode, o.outcome, o.ttft, elapsed, o.reserve+o.finish, o.admit, o.write, o.quotaFailed)
 	}
 	for i, a := range o.route.Attempts {
 		m.attempts.WithLabelValues(a.Endpoint, o.mode, strconv.Itoa(i+1), a.Result).Inc()

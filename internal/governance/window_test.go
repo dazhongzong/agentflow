@@ -87,3 +87,40 @@ func TestEvidenceContinuity(t *testing.T) {
 		t.Fatal("invalid")
 	}
 }
+
+func TestPairEvidenceGuards(t *testing.T) {
+	now := time.Now()
+	s := routing.Snapshot{Version: 1, Strategy: routing.Weighted, Instances: []routing.Instance{
+		{ID: "qwen-a", Weight: 2, Capacity: 1, Healthy: true, LastProbe: now},
+		{ID: "qwen-b", Weight: 1, Capacity: 1, Healthy: true, LastProbe: now}}}
+	e := Evidence{QwenDemo: true, Version: 1, ID: "pair"}
+	for i := range e.Windows {
+		w := &e.Windows[i]
+		w.End = now.Add(time.Duration(i-1) * 12 * time.Second)
+		w.Requests, w.TTFTCount = 6, 6
+		w.A = Stats{Primary: 4, Attempts: 4, Success: 4, HeldMS: 4000}
+		w.B = Stats{Primary: 2, Attempts: 2, Success: 2, HeldMS: 400}
+		w.A.First[50], w.B.First[10] = 4, 2
+	}
+	if !safe(s, e, 1, 1, now) {
+		t.Fatal("valid pair rejected")
+	}
+	mock := e
+	mock.QwenDemo = false
+	if fresh(mock, now) || verify(mock, e) != "insufficient" {
+		t.Fatal("mixed evidence")
+	}
+	s.Instances[1].Inflight = 1
+	if safe(s, e, 1, 1, now) {
+		t.Fatal("busy receiver")
+	}
+	s.Instances[1].Inflight = 0
+	e.Windows[0].B.HeldMS = 6000 // Three projected requests at 3s each occupy 75%.
+	if safe(s, e, 1, 1, now) {
+		t.Fatal("projected saturation")
+	}
+	e.Windows[1].TTFTCount--
+	if fresh(e, now) {
+		t.Fatal("missing first content")
+	}
+}

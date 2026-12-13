@@ -9,7 +9,8 @@ import (
 	"github.com/dazhongzong/agentflow/internal/routing"
 )
 
-// Fixed-size, non-overlapping 60s evidence. Values are milliseconds.
+// The default 60s profile uses 1ms bins. Only the isolated, single-slot
+// Qwen demo uses 20ms bins and two 12s windows with six requests each.
 // Last bucket includes overflow and cannot establish a latency difference.
 type Histogram [202]int
 
@@ -44,11 +45,13 @@ type Window struct {
 	Invalid                     bool
 }
 type Evidence struct {
-	ID      string
-	Version int64
-	Windows [2]Window
+	QwenDemo bool `json:",omitempty"`
+	ID       string
+	Version  int64
+	Windows  [2]Window
 }
 type Recorder struct {
+	qwenDemo          bool
 	mu                sync.Mutex
 	dropped           atomic.Bool
 	start, lastSample time.Time
@@ -58,6 +61,30 @@ type Recorder struct {
 	index             int
 }
 
+func (r *Recorder) endpoints() (string, string) {
+	if r.qwenDemo {
+		return "qwen-a", "qwen-b"
+	}
+	return "mock-a", "mock-b"
+}
+func (e Evidence) duration() time.Duration {
+	if e.QwenDemo {
+		return 12 * time.Second
+	}
+	return time.Minute
+}
+func (e Evidence) binMS() int {
+	if e.QwenDemo {
+		return 20
+	}
+	return 1
+}
+func (e Evidence) minimum() int {
+	if e.QwenDemo {
+		return 2
+	}
+	return 100
+}
 func (r *Recorder) Record(trace routing.Trace, mode, outcome string, ttft, total, ledger, admit, write time.Duration, cleanupFailed bool) {
 	if !r.mu.TryLock() {
 		r.dropped.Store(true)
@@ -66,7 +93,9 @@ func (r *Recorder) Record(trace routing.Trace, mode, outcome string, ttft, total
 	defer r.mu.Unlock()
 	w := &r.current
 	w.Requests++
-	w.Total.add(total)
+	scale := time.Duration(r.latest.binMS())
+	w.Total.add(total / scale)
+	aID, bID := r.endpoints()
 	if outcome != "ok" {
 		w.Errors++
 	}
@@ -79,9 +108,9 @@ func (r *Recorder) Record(trace routing.Trace, mode, outcome string, ttft, total
 	}
 	for i, a := range trace.Attempts {
 		s := &w.A
-		if a.Endpoint == "mock-b" {
+		if a.Endpoint == bID {
 			s = &w.B
-		} else if a.Endpoint != "mock-a" {
+		} else if a.Endpoint != aID {
 			w.Invalid = true
 			continue
 		}
@@ -92,7 +121,7 @@ func (r *Recorder) Record(trace routing.Trace, mode, outcome string, ttft, total
 		s.HeldMS += float64(a.Held) / 1e6
 		if mode == "sse" && outcome == "ok" && a.Result == "ok" && a.FirstWait > 0 {
 			s.Success++
-			s.First.add(a.FirstWait)
+			s.First.add(a.FirstWait / scale)
 		}
 	}
 }
@@ -105,7 +134,7 @@ func (r *Recorder) sample(now time.Time, s routing.Snapshot) {
 	r.lastSample = now
 	if gap < 0 || gap > 4*time.Second || (gap-wallGap).Abs() > time.Second || s.Version != r.latest.Version || s.Draining != 0 || r.start.IsZero() {
 		r.start = now
-		r.latest = Evidence{Version: s.Version}
+		r.latest = Evidence{Version: s.Version, QwenDemo: r.qwenDemo}
 		r.current = Window{}
 		r.dropped.Store(false)
 		return
@@ -120,13 +149,13 @@ func (r *Recorder) sample(now time.Time, s routing.Snapshot) {
 			r.current.B.Peak = max(x.Inflight, r.current.B.Peak)
 		}
 	}
-	if now.Sub(r.start) < time.Minute {
+	if now.Sub(r.start) < r.latest.duration() {
 		return
 	}
-	r.current.A.FirstP95MS = r.current.A.First.P95()
-	r.current.B.FirstP95MS = r.current.B.First.P95()
+	r.current.A.FirstP95MS = r.current.A.First.P95() * r.latest.binMS()
+	r.current.B.FirstP95MS = r.current.B.First.P95() * r.latest.binMS()
 	r.current.End = now
-	if r.dropped.Swap(false) || now.Sub(r.start) > 63*time.Second {
+	if r.dropped.Swap(false) || now.Sub(r.start) > r.latest.duration()+3*time.Second {
 		r.current.Invalid = true
 	}
 	r.history[r.index%len(r.history)] = r.current
@@ -150,7 +179,14 @@ func (r *Recorder) read() Evidence {
 func fresh(e Evidence, now time.Time) bool {
 	gap := e.Windows[1].End.Sub(e.Windows[0].End)
 	age := now.Sub(e.Windows[1].End)
-	return e.ID != "" && gap >= time.Minute && gap <= 63*time.Second && age >= 0 && age <= 5*time.Minute && !e.Windows[0].Invalid && !e.Windows[1].Invalid
+	if e.QwenDemo {
+		for _, w := range e.Windows {
+			if w.Requests != 6 || w.TTFTCount != 6 || w.Errors != 0 || w.A.Success+w.B.Success != 6 || w.A.Attempts+w.B.Attempts != 6 || w.A.Success < 2 || w.B.Success < 2 || w.Total.P95() == 201 {
+				return false
+			}
+		}
+	}
+	return e.ID != "" && gap >= e.duration() && gap <= e.duration()+3*time.Second && age >= 0 && age <= 5*time.Minute && !e.Windows[0].Invalid && !e.Windows[1].Invalid
 }
 
 func safe(s routing.Snapshot, e Evidence, a, b int, now time.Time) bool {
@@ -179,10 +215,17 @@ func safe(s routing.Snapshot, e Evidence, a, b int, now time.Time) bool {
 		if delta > 0 {
 			slow, fast, capacity, weight = w.B, w.A, x.Capacity, a
 		}
-		if fast.Attempts == 0 || fast.First.P95() == 201 || w.Invalid || w.End.After(now) || slow.Success < 100 || fast.Success < 100 || w.Errors != 0 || slow.First.P95()-fast.First.P95() < 51 || fast.Peak*4 >= capacity*3 {
+		if fast.Attempts == 0 || fast.First.P95() == 201 || w.Invalid || w.End.After(now) || slow.Success < e.minimum() || fast.Success < e.minimum() || w.Errors != 0 || (slow.First.P95()-fast.First.P95()-1)*e.binMS() < 50 {
 			return false
 		}
-		predicted := float64(w.Requests*weight) / float64(a+b) * fast.HeldMS / float64(fast.Attempts) / 60000
+		if e.QwenDemo {
+			if receiver.Inflight != 0 || fast.HeldMS <= 0 || fast.HeldMS >= float64(e.duration().Milliseconds())*.75 {
+				return false
+			}
+		} else if fast.Peak*4 >= capacity*3 {
+			return false
+		}
+		predicted := float64(w.Requests*weight) / float64(a+b) * fast.HeldMS / float64(fast.Attempts) / float64(e.duration().Milliseconds())
 		if predicted >= float64(capacity)*.75 {
 			return false
 		}
@@ -191,10 +234,13 @@ func safe(s routing.Snapshot, e Evidence, a, b int, now time.Time) bool {
 }
 
 func verify(before, after Evidence) string {
+	if before.QwenDemo != after.QwenDemo {
+		return "insufficient"
+	}
 	result := "improved"
 	for i, w := range after.Windows {
 		b := before.Windows[i]
-		if w.A.Primary+w.B.Primary != w.Requests || b.A.Primary+b.B.Primary != b.Requests || w.TTFTCount == 0 || b.TTFTCount == 0 || w.Requests == 0 || b.Requests == 0 || w.Invalid || b.Invalid || w.Requests*10 < b.Requests*9 || w.Requests*10 > b.Requests*11 || w.Total.P95() == 201 || b.Total.P95() == 201 || w.A.Success < 100 || w.B.Success < 100 {
+		if w.A.Primary+w.B.Primary != w.Requests || b.A.Primary+b.B.Primary != b.Requests || w.TTFTCount == 0 || b.TTFTCount == 0 || w.Requests == 0 || b.Requests == 0 || w.Invalid || b.Invalid || w.Requests*10 < b.Requests*9 || w.Requests*10 > b.Requests*11 || w.Total.P95() == 201 || b.Total.P95() == 201 || w.A.Success < after.minimum() || w.B.Success < after.minimum() {
 			return "insufficient"
 		}
 		if float64(w.Errors)/float64(w.Requests) > float64(b.Errors)/float64(b.Requests)+.01 || w.Total.P95()*5 > b.Total.P95()*6 {
