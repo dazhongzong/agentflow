@@ -1,10 +1,11 @@
 # Project status
 
-Current: AF-17 / IN REVIEW
-Last accepted task: AF-16
+Current: AF-00～AF-17 已全部验收合并，项目开发结束，不启动 AF-18。本项目采用 [MIT License](LICENSE)，交付说明见 [收尾 PR](https://github.com/dazhongzong/agentflow/pull/23)。
 
-- 负责人已验收 [AF-16 双端点对照](https://github.com/dazhongzong/agentflow/pull/21)，已合并至 main（8e32824，[主线 CI](https://github.com/dazhongzong/agentflow/actions/runs/49119868973)）。[运行说明](README.md#双端点调权演示)。
-- [AF-17 Agent 辅助治理闭环](docs/ROADMAP.md#af-17-agent-辅助治理闭环)已完成真实 MCP 提案、独立人工审批和双 Qwen 复测，待 GPT 独立审查及负责人验收。
+Last accepted task: [AF-17 Agent 辅助治理闭环](https://github.com/dazhongzong/agentflow/pull/22)
+
+- AF-17 合并提交 [cc4583c](https://github.com/dazhongzong/agentflow/commit/cc4583c4ad8a6471bf00e3ba967cbd32c235483a) 的 [main 分支 CI](https://github.com/dazhongzong/agentflow/actions/runs/49123176349) 已通过（make check）。
+- [联合演示](README.md#agent-与人工联合调权)已完成 MCP 提案、独立人工审批与执行、双 Qwen 复测及结果回读。未实测真人回滚。
 
 ## 非阻塞遗留风险
 
