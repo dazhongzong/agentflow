@@ -127,6 +127,12 @@ func (r *Recorder) Record(trace routing.Trace, mode, outcome string, ttft, total
 }
 
 func (r *Recorder) sample(now time.Time, s routing.Snapshot) {
+	r.observe(now, s, false)
+}
+
+// During interactive Qwen review, keep checking probes and clock continuity
+// without rolling empty windows or extending the lifetime of measured data.
+func (r *Recorder) observe(now time.Time, s routing.Snapshot, reviewing bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	gap := now.Sub(r.lastSample)
@@ -148,6 +154,12 @@ func (r *Recorder) sample(now time.Time, s routing.Snapshot) {
 		} else {
 			r.current.B.Peak = max(x.Inflight, r.current.B.Peak)
 		}
+	}
+	if reviewing && r.qwenDemo {
+		if r.current.Requests != 0 {
+			r.current.Invalid = true
+		}
+		return
 	}
 	if now.Sub(r.start) < r.latest.duration() {
 		return

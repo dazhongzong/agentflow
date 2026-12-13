@@ -212,6 +212,14 @@ func TestGovernance(t *testing.T) {
 	if !tool("evaluate_weights", in).Allowed {
 		t.Fatal("evaluation")
 	}
+	rejected := Input{ID: tool("submit_proposal", in).Change.ID}
+	call(human.Credential, "reject", rejected)
+	deny(human.Credential, "approve", rejected)
+	deny(human.Credential, "apply", rejected)
+	if !tool("get_change", rejected).Change.Rejected || s.Pool.Snapshot().Version != 1 {
+		t.Fatal("rejection was not final")
+	}
+	in.Nonce = rand.Text()
 	publish := func(in Input) Input {
 		t.Helper()
 		id := Input{ID: tool("submit_proposal", in).Change.ID}

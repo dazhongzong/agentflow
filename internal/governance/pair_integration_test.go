@@ -46,7 +46,12 @@ func TestQwenPair(t *testing.T) {
 	if os.Getenv("AF_TEST_QWEN_PAIR") != "1" {
 		t.Skip("make qwen-pair")
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 180*time.Second)
+	bin := os.Getenv("AF_AGENT_BIN")
+	limit := 180 * time.Second
+	if bin != "" {
+		limit = 20 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), limit)
 	defer cancel()
 	check := func(err error) {
 		t.Helper()
@@ -223,7 +228,7 @@ func TestQwenPair(t *testing.T) {
 			sample()
 			w := s.read().Windows[1]
 			t.Logf("v%d A:B=%d:%d upstream P95 bins(ms)=%d:%d TTFT mean=%.2fms occupied=%.1f%%/%.1f%% invalid=%t", version, w.A.Primary, w.B.Primary, w.A.FirstP95MS, w.B.FirstP95MS, w.TTFTMS/6, w.A.HeldMS/120, w.B.HeldMS/120, w.Invalid)
-			if w.Invalid || w.A.Primary != first || w.B.Primary != 6-first {
+			if w.Invalid || (first >= 0 && (w.A.Primary != first || w.B.Primary != 6-first)) {
 				t.Fatalf("invalid window: elapsed=%s requests=%d errors=%d ttftCount=%d", w.End.Sub(start), w.Requests, w.Errors, w.TTFTCount)
 			}
 		}
@@ -232,6 +237,10 @@ func TestQwenPair(t *testing.T) {
 			t.Fatal("invalid evidence")
 		}
 		return e
+	}
+	if bin != "" {
+		reviewPair(t, ctx, bin, addr, delegate, human.Credential, &s, measure)
+		return
 	}
 	publish := func(e Evidence, weight int, rollback bool) Input {
 		in := Input{Base: e.Version, A: weight, B: 1, Evidence: e.ID, Nonce: rand.Text(), Rollback: rollback}

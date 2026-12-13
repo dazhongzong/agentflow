@@ -82,11 +82,19 @@ func run(args []string) error {
 			return governance.Denied
 		}
 		c := r.Change
-		fmt.Printf("shared mock pool, all tenants. current %+v, change %s base %d -> a=%d b=%d rollback=%t recovery=%t expiry=%s\n", r.Route, c.ID, c.Base, c.A, c.B, c.Rollback, c.Recovery, c.Expires)
+		fmt.Printf("shared route pool, all tenants. current %+v, change %s base %d -> a=%d b=%d rollback=%t recovery=%t expiry=%s\n", r.Route, c.ID, c.Base, c.A, c.B, c.Rollback, c.Recovery, c.Expires)
 		if action != "get_change" {
 			fmt.Printf("proposer grant %s, target v%d, evidence %s (latest %s)\n", c.ProposerGrant, r.Target, c.Evidence.ID, r.Evidence.ID)
 			for _, w := range c.Evidence.Windows {
 				fmt.Printf("end %s, successful SSE %d/%d, first upstream P95 %d/%d ms, peak slots %d/%d, errors %d, invalid %t\n", w.End, w.A.Success, w.B.Success, w.A.FirstP95MS, w.B.FirstP95MS, w.A.Peak, w.B.Peak, w.Errors, w.Invalid)
+			}
+			if c.Evidence.QwenDemo {
+				fmt.Println("Qwen A injected +750ms")
+				if action == "verify" {
+					fmt.Printf("post-change evidence deadline %s\n", r.Evidence.Windows[1].End.Add(5*time.Minute).Local())
+				} else if !c.Rollback && !c.Recovery && action != "reject" {
+					fmt.Printf("baseline evidence deadline %s (proposal expiry also applies)\n", c.Evidence.Windows[1].End.Add(5*time.Minute).Local())
+				}
 			}
 			fmt.Printf("Type %s %s to confirm: ", action, c.ID)
 			line, err := bufio.NewReader(os.Stdin).ReadString('\n')
@@ -97,6 +105,10 @@ func run(args []string) error {
 			if err != nil {
 				return err
 			}
+		}
+		if c.Evidence.QwenDemo {
+			fmt.Printf("change=%s approved=%t rejected=%t applied=v%d verified=%t\n", c.ID, r.Change.Approved, r.Change.Rejected, r.Change.Applied, len(r.Change.Verification) > 0)
+			return nil
 		}
 		return json.NewEncoder(os.Stdout).Encode(r.Change)
 	}

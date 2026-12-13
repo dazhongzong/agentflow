@@ -87,7 +87,12 @@ export AF_TEST_BINARY="$(realpath "$binary")"
 export AF_TEST_COMPOSE_PROJECT="$project" AF_TEST_COMPOSE_FILE="$(pwd)/deploy/compose/compose.yml"
 unset AF_GOVERNANCE AF_TEST_LOAD AF_METRICS_TOKEN AF_MOCK_TENANTS AF_MOCK_ROUTING
 unset AF_QWEN_TENANTS AF_TEST_QWEN
-unset AF_TEST_QWEN_PAIR
+unset AF_TEST_QWEN_PAIR AF_AGENT_BIN
+if [[ "$mode" == agent-demo ]]; then
+    "$3" up
+    AF_AGENT_BIN="$(realpath bin)" AF_TEST_QWEN_PAIR=1 go test -tags=integration -count=1 -timeout=22m -run "^TestQwenPair$" -v ./internal/governance
+    exit 0
+fi
 if [[ "$mode" == qwen-pair ]]; then
     "$3" up
     AF_TEST_QWEN_PAIR=1 go test -tags=integration -count=1 -timeout=200s -run "^TestQwenPair$" -v ./internal/governance
