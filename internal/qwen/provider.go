@@ -1,0 +1,158 @@
+// Package qwen runs one local CPU inference at a time. A request owns its
+// worker until exit, so cancellation cannot affect a later tenant's request.
+package qwen
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	_ "embed"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+
+	"github.com/dazhongzong/agentflow/internal/model"
+	"github.com/dazhongzong/agentflow/internal/routing"
+)
+
+//go:embed worker.py
+var worker string
+
+type Provider struct {
+	python, dir string
+	slot        chan struct{}
+}
+
+func New(python, dir string) (*Provider, error) {
+	if !filepath.IsAbs(python) || !filepath.IsAbs(dir) {
+		return nil, errors.New("absolute Qwen paths required")
+	}
+	for _, path := range []string{python, filepath.Join(dir, "model.safetensors"), filepath.Join(dir, "tokenizer.json"), filepath.Join(dir, "config.json")} {
+		if st, err := os.Stat(path); err != nil || !st.Mode().IsRegular() {
+			return nil, errors.New("missing Qwen runtime or weights")
+		}
+	}
+	return &Provider{python, dir, make(chan struct{}, 1)}, nil
+}
+
+type event struct {
+	Prompt, Output int
+	Text, Finish   string
+	Rejected       bool
+}
+type stream struct {
+	cmd            *exec.Cmd
+	lines          *bufio.Scanner
+	slot           chan struct{}
+	once           sync.Once
+	prompt         int
+	finished, done bool
+}
+
+func (p *Provider) OpenStream(ctx context.Context, r model.CompletionRequest) (model.Stream, error) {
+	select {
+	case p.slot <- struct{}{}:
+	default:
+		return nil, routing.ErrUnavailable
+	}
+	body, err := json.Marshal(r.Messages)
+	if err != nil {
+		<-p.slot
+		return nil, model.ErrNotExecuted
+	}
+	cmd := exec.CommandContext(ctx, p.python, "-I", "-c", worker, p.dir, strconv.Itoa(model.QwenInput), strconv.Itoa(model.QwenOutput))
+	cmd.Env = []string{"HF_HUB_OFFLINE=1", "CUDA_VISIBLE_DEVICES=", "TOKENIZERS_PARALLELISM=false", "PATH=/usr/bin:/bin"}
+	cmd.Stdin = bytes.NewReader(body)
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		<-p.slot
+		return nil, model.ErrNotExecuted
+	}
+	if err = cmd.Start(); err != nil {
+		<-p.slot
+		return nil, model.ErrNotExecuted
+	}
+	s := &stream{cmd: cmd, slot: p.slot, lines: bufio.NewScanner(out)}
+	e, err := s.read()
+	if err != nil || e.Prompt < 1 || e.Prompt > model.QwenInput {
+		s.Close()
+		if e.Rejected && err == nil {
+			return nil, errors.Join(model.ErrInputLimit, model.ErrNotExecuted)
+		}
+		return nil, model.ErrInvalidStream
+	}
+	s.prompt = e.Prompt
+	return s, nil
+}
+
+func (s *stream) read() (event, error) {
+	var e event
+	if !s.lines.Scan() || json.Unmarshal(s.lines.Bytes(), &e) != nil {
+		return event{}, model.ErrInvalidStream
+	}
+	return e, nil
+}
+
+func (s *stream) Close() error {
+	s.once.Do(func() {
+		_ = s.cmd.Process.Kill()
+		_ = s.cmd.Wait()
+		<-s.slot
+	})
+	return nil
+}
+
+func (s *stream) Recv(ctx context.Context) (model.Chunk, error) {
+	if err := ctx.Err(); err != nil {
+		return model.Chunk{}, err
+	}
+	if s.done {
+		return model.Chunk{}, io.EOF
+	}
+	if s.finished {
+		s.done = true
+		return model.Chunk{Done: true}, nil
+	}
+	stop := context.AfterFunc(ctx, func() { s.Close() })
+	defer stop()
+	e, err := s.read()
+	if err != nil {
+		return model.Chunk{}, err
+	}
+	if e.Text != "" {
+		return model.Chunk{Content: e.Text}, nil
+	}
+	if e.Output < 1 || e.Output > model.QwenOutput || (e.Finish != "length" && e.Finish != "stop") {
+		return model.Chunk{}, model.ErrInvalidStream
+	}
+	// Reap the worker before the gateway can flush DONE. A sequential
+	// request must not race a previous worker still holding the CPU slot.
+	s.Close()
+	s.finished = true
+	return model.Chunk{FinishReason: e.Finish, Usage: &model.Usage{PromptTokens: s.prompt, CompletionTokens: e.Output, TotalTokens: s.prompt + e.Output}}, nil
+}
+
+func (p *Provider) Complete(ctx context.Context, r model.CompletionRequest) (model.CompletionResponse, error) {
+	s, err := p.OpenStream(ctx, r)
+	if err != nil {
+		return model.CompletionResponse{}, err
+	}
+	defer s.Close()
+	var content strings.Builder
+	for {
+		c, err := s.Recv(ctx)
+		if err != nil {
+			return model.CompletionResponse{}, err
+		}
+		content.WriteString(c.Content)
+		if c.Usage != nil {
+			return model.CompletionResponse{Content: content.String(), FinishReason: c.FinishReason, Usage: *c.Usage}, nil
+		}
+	}
+}

@@ -17,6 +17,7 @@ type observationKey struct{}
 
 // Only the handler goroutine updates the record, including deferred cleanup.
 type observation struct {
+	localQwen                    bool
 	route                        routing.Trace
 	write                        time.Duration
 	start                        time.Time
@@ -100,7 +101,7 @@ func accessLog(logger *slog.Logger, m *Metrics) gin.HandlerFunc {
 }
 
 func (m *Metrics) record(o *observation, status int, elapsed time.Duration) {
-	if m.OnChat != nil {
+	if m.OnChat != nil && !o.localQwen {
 		m.OnChat(o.route, o.mode, o.outcome, o.ttft, elapsed, o.reserve+o.finish, o.admit, o.write, o.quotaFailed)
 	}
 	for i, a := range o.route.Attempts {

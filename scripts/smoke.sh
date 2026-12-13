@@ -86,6 +86,12 @@ printf 'PostgreSQL server: %s\n' "$(psql -d agentflow -c 'SHOW server_version')"
 export AF_TEST_BINARY="$(realpath "$binary")"
 export AF_TEST_COMPOSE_PROJECT="$project" AF_TEST_COMPOSE_FILE="$(pwd)/deploy/compose/compose.yml"
 unset AF_GOVERNANCE AF_TEST_LOAD AF_METRICS_TOKEN AF_MOCK_TENANTS AF_MOCK_ROUTING
+unset AF_QWEN_TENANTS AF_TEST_QWEN
+if [[ "$mode" == qwen ]]; then
+    "$3" up
+    AF_TEST_QWEN=1 go test -tags=integration -count=1 -timeout=120s -run "^TestLocalQwen$" -v ./tests/integration
+    exit 0
+fi
 unset AF_QUOTA_RPM AF_QUOTA_TPM AF_QUOTA_INFLIGHT AF_MOCK_ENDPOINT_CAPACITY
 governance_test() {
     go build -o bin/agentflow-mcp ./cmd/mcp

@@ -80,6 +80,8 @@ func (s *Service) Complete(ctx context.Context, prepared Call) (model.Completion
 		return response, errors.Join(ctx.Err(), safe)
 	case errors.Is(call.Err(), context.DeadlineExceeded), errors.Is(err, context.DeadlineExceeded):
 		return response, errors.Join(ErrTimeout, safe)
+	case errors.Is(err, model.ErrInputLimit):
+		return model.CompletionResponse{}, err
 	case errors.Is(err, ErrUnavailable):
 		return model.CompletionResponse{}, ErrUnavailable
 	case err != nil:

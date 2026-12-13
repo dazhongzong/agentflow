@@ -87,6 +87,10 @@ func startWith(t *testing.T, inflight int, scenario string) *fixture {
 	cmd := exec.CommandContext(child, os.Getenv("AF_TEST_BINARY"))
 	cmd.Env = append(os.Environ(), "AF_HTTP_ADDR=127.0.0.1:0", "AF_METRICS_TOKEN="+f.token, "AF_MOCK_TENANTS="+admin.TenantID,
 		"AF_MOCK_ROUTING=weighted", "AF_MOCK_ENDPOINT_CAPACITY=8", "AF_QUOTA_RPM=1000000", "AF_QUOTA_TPM=10000000", fmt.Sprintf("AF_QUOTA_INFLIGHT=%d", inflight))
+	if os.Getenv("AF_TEST_QWEN") == "1" {
+		cmd.Env = append(cmd.Env, "AF_QWEN_TENANTS="+admin.TenantID)
+		f.client.Timeout = 35 * time.Second
+	}
 	if scenario != "" {
 		other, e := svc.Bootstrap(ctx, strings.ToLower(rand.Text()), rand.Text(), time.Hour)
 		check(t, e)

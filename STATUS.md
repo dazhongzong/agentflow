@@ -1,13 +1,14 @@
 # Project status
 
-Current: AF-15 / DRAFT REVIEW
-Last accepted task: AF-14
+Current: AF-15 / ACCEPTED
+Last accepted task: AF-15
 
-- [AF-15 本地 Qwen3-0.6B 推理](https://github.com/dazhongzong/agentflow/pull/19) 待负责人最终验收与合并。AF-16 尚未启动。
-- [AF-14 账本归因与调权保护](docs/tasks/AF-14.md) 已验收并合并，[主线 CI](https://github.com/dazhongzong/agentflow/actions/runs/48998168698) 通过。
+- 负责人已验收 [AF-15 本地 Qwen3-0.6B 推理](https://github.com/dazhongzong/agentflow/pull/19)，已合并至 main（`03edcc4`，[主线 CI](https://github.com/dazhongzong/agentflow/actions/runs/49110652913)）。[运行说明](README.md#可选的本地-qwen3-06b)。
+- AF-16 尚未授权，未启动。
 
 ## 非阻塞遗留风险
 
+- Qwen 仅支持显式授权的单进程单槽推理，冷启动计入超时。
 - [Mock 治理演练](docs/GOVERNANCE.md#ubuntu-2404-实测) 使用加速窗口与模拟审批，真实多端点治理及独立人员联合演练未测。
 - 常规 PostgreSQL、Redis 平台及鉴权集成测试仍未启用 Race Detector，待验证 `PoolSize < MaxActiveConns` 的扩展容量。
 - Redis 错误诊断的脱敏粒度待完善。
