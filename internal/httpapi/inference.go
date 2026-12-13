@@ -64,10 +64,15 @@ func (api inferenceAPI) complete(c *gin.Context) {
 	}
 	o := observed(ctx)
 	if o != nil {
+		o.localQwen = call.Model == model.QwenID
 		o.mode = "json"
 		if call.Stream {
 			o.mode = "sse"
 		}
+	}
+	estimate, version := quota.MockEstimate, billing.MockPriceVersion
+	if call.Model == model.QwenID {
+		estimate, version = model.QwenInput+model.QwenOutput, billing.QwenVersion
 	}
 	id := authRequestID(ctx)
 	accounting := requestAccounting{
@@ -77,7 +82,7 @@ func (api inferenceAPI) complete(c *gin.Context) {
 	if api.limiter != nil {
 		reserve, cancel := context.WithTimeout(ctx, time.Second)
 		started := time.Now()
-		err := api.limiter.Reserve(reserve, principal.TenantID, id)
+		err := api.limiter.ReserveTokens(reserve, principal.TenantID, id, estimate)
 		if o != nil {
 			o.admit = time.Since(started)
 		}
@@ -95,7 +100,7 @@ func (api inferenceAPI) complete(c *gin.Context) {
 	if api.budget != nil {
 		reserve, cancel := context.WithTimeout(ctx, time.Second)
 		started := time.Now()
-		err := api.budget.Reserve(reserve, principal.TenantID, id, call.Model, billing.MockPriceVersion)
+		err := api.budget.Reserve(reserve, principal.TenantID, id, call.Model, version)
 		if o != nil {
 			o.reserve = time.Since(started)
 		}
@@ -152,6 +157,8 @@ func writeInferenceError(c *gin.Context, err error) {
 	case errors.As(err, &tooLarge):
 		c.Header("Connection", "close")
 		writeError(c, http.StatusRequestEntityTooLarge, "request_too_large", "request body exceeds 1 MiB")
+	case errors.Is(err, model.ErrInputLimit):
+		writeError(c, 400, "invalid_request", "input exceeds model token limit")
 	case errors.Is(err, gateway.ErrInvalid):
 		writeError(c, http.StatusBadRequest, "invalid_request", "unsupported or invalid inference request")
 	case errors.Is(err, gateway.ErrModelNotFound):

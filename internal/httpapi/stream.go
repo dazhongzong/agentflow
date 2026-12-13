@@ -204,6 +204,8 @@ func (api inferenceAPI) streamFailure(c *gin.Context, ctx context.Context, err e
 	mapped := gateway.ErrUpstream
 	if errors.Is(err, billing.ErrUnavailable) {
 		mapped = billing.ErrUnavailable
+	} else if errors.Is(err, model.ErrInputLimit) {
+		mapped = model.ErrInputLimit
 	} else if errors.Is(err, gateway.ErrUnavailable) {
 		mapped = gateway.ErrUnavailable
 	}

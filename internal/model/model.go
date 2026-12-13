@@ -75,7 +75,14 @@ func (r *Registry) Lookup(tenant, id string) (Binding, bool) {
 	return binding, ok
 }
 
-const MockID = "mock"
+const (
+	MockID     = "mock"
+	QwenID     = "qwen3-0.6b"
+	QwenInput  = 256
+	QwenOutput = 32
+)
+
+var ErrInputLimit = errors.New("input exceeds token limit")
 
 type Mock struct{}
 

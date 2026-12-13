@@ -6,10 +6,13 @@ import (
 	"math"
 	"regexp"
 
+	"github.com/dazhongzong/agentflow/internal/model"
 	"gorm.io/gorm"
 )
 
 const (
+	QwenVersion            = "qwen3-local-v1"
+	QwenHold         int64 = model.QwenInput*2 + model.QwenOutput*8
 	MockModel              = "mock"
 	MockPriceVersion       = "mock-v1"
 	MockHold         int64 = 64
@@ -139,9 +142,16 @@ func loadReservation(tx *gorm.DB, tenant, id string, row *reservation) error {
 	return nil
 }
 
-func (s *Store) Reserve(ctx context.Context, tenant, id, model, version string) error {
-	if tenant == "" || id == "" || len(id) > 100 || model == "" || version == "" {
+func (s *Store) Reserve(ctx context.Context, tenant, id, name, version string) error {
+	if tenant == "" || id == "" || len(id) > 100 || name == "" || version == "" {
 		return ErrInvalid
+	}
+	hold := MockHold
+	if name == model.QwenID {
+		if version != QwenVersion {
+			return ErrInvalid
+		}
+		hold = QwenHold
 	}
 	return s.transaction(ctx, func(tx *gorm.DB) error {
 		var account Account
@@ -155,29 +165,39 @@ func (s *Store) Reserve(ctx context.Context, tenant, id, model, version string) 
 		err := loadReservation(tx, tenant, id, &old)
 		switch {
 		case err == nil:
-			if old.Model != model || old.PriceVersion != version || old.Amount != MockHold {
+			if old.Model != name || old.PriceVersion != version || old.Amount != hold {
 				return ErrConflict
 			}
 			return ErrReplay
 		case !errors.Is(err, ErrNotFound):
 			return err
 		}
-		if account.Available < MockHold {
+		if account.Available < hold {
 			return ErrBudget
 		}
+		if name == model.QwenID {
+			// Existing tenants acquire this immutable price on first use.
+			if err := tx.Exec("INSERT INTO price_versions (tenant_id, model, version, input_rate, output_rate) VALUES (?, ?, ?, 2, 8) ON CONFLICT DO NOTHING", tenant, name, version).Error; err != nil {
+				return err
+			}
+			var valid bool
+			if err := tx.Raw("SELECT EXISTS(SELECT 1 FROM price_versions WHERE tenant_id=? AND model=? AND version=? AND input_rate=2 AND output_rate=8)", tenant, name, version).Scan(&valid).Error; err != nil || !valid {
+				return ErrConflict
+			}
+		}
 		if err := tx.Exec("INSERT INTO requests (tenant_id, request_id, model, price_version) VALUES (?, ?, ?, ?)",
-			tenant, id, model, version).Error; err != nil {
+			tenant, id, name, version).Error; err != nil {
 			return err
 		}
 		if err := tx.Exec("INSERT INTO reservations (tenant_id, request_id, amount, state) VALUES (?, ?, ?, ?)",
-			tenant, id, MockHold, Reserved).Error; err != nil {
+			tenant, id, hold, Reserved).Error; err != nil {
 			return err
 		}
 		if err := tx.Exec("UPDATE accounts SET available = available - ?, held = held + ? WHERE tenant_id = ?",
-			MockHold, MockHold, tenant).Error; err != nil {
+			hold, hold, tenant).Error; err != nil {
 			return err
 		}
-		return appendLedger(tx, tenant, id, "reserve", -MockHold, MockHold, 0)
+		return appendLedger(tx, tenant, id, "reserve", -hold, hold, 0)
 	})
 }
 
