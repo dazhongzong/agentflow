@@ -1,6 +1,8 @@
 # AgentFlow
 
-Go 推理网关，支持 Mock 治理与可选的本地 Qwen3-0.6B，费用仅使用模拟额度。
+AgentFlow 是用 Go 构建的 AI 推理流量治理网关，支持多租户、Token 计量、模拟预算、Mock 治理和可选的本地 Qwen3-0.6B 推理。
+
+[后续演示](docs/ROADMAP.md)将展示同一模型的一个端点变慢时，Agent 如何协助人判断是否调权，并验证调整效果。
 
 ## 本地启动
 
