@@ -36,6 +36,12 @@ migrate-up: build-migrate
 smoke: build
 	timeout --kill-after=40s 180s bash scripts/smoke.sh smoke "./$(API_BINARY)"
 
+.PHONY: agent-demo
+agent-demo: build build-migrate
+	go build -o bin/agentflow-mcp ./cmd/mcp
+	go build -o bin/agentflow-govern ./cmd/govern
+	bash scripts/smoke.sh agent-demo "./$(API_BINARY)" "./$(MIGRATE_BINARY)"
+
 qwen-pair: build build-migrate
 	timeout --kill-after=40s 260s bash scripts/smoke.sh qwen-pair "./$(API_BINARY)" "./$(MIGRATE_BINARY)"
 

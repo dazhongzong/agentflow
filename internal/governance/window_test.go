@@ -124,3 +124,29 @@ func TestPairEvidenceGuards(t *testing.T) {
 		t.Fatal("missing first content")
 	}
 }
+
+func TestQwenReviewContinuity(t *testing.T) {
+	now := time.Now()
+	snap := routing.Snapshot{Version: 1, Instances: []routing.Instance{{Healthy: true}, {Healthy: true}}}
+	r := Recorder{qwenDemo: true, start: now, lastSample: now, latest: Evidence{ID: "baseline", Version: 1, QwenDemo: true}}
+	for i := range r.latest.Windows {
+		w := &r.latest.Windows[i]
+		w.End = now.Add(time.Duration(i-1) * 12 * time.Second)
+		w.Requests, w.TTFTCount = 6, 6
+		w.A.Success, w.A.Attempts, w.B.Success, w.B.Attempts = 4, 4, 2, 2
+	}
+	for i := 1; i <= 301; i++ {
+		at := now.Add(time.Duration(i) * time.Second)
+		for j := range snap.Instances {
+			snap.Instances[j].LastProbe = at
+		}
+		r.observe(at, snap, true)
+		if e := r.read(); e.ID != "baseline" || fresh(e, at) != (i <= 300) {
+			t.Fatalf("review second %d", i)
+		}
+	}
+	r.observe(now.Add(306*time.Second), snap, true)
+	if r.read().ID != "" {
+		t.Fatal("sampling gap retained evidence")
+	}
+}

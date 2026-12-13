@@ -1,15 +1,16 @@
 # Project status
 
-Current: AF-16 / IN REVIEW
-Last accepted task: AF-15
+Current: AF-17 / IN REVIEW
+Last accepted task: AF-16
 
-- 负责人已验收 [AF-15 本地 Qwen3-0.6B 推理](https://github.com/dazhongzong/agentflow/pull/19)，已合并至 main（`03edcc4`，[主线 CI](https://github.com/dazhongzong/agentflow/actions/runs/49110652913)）。[运行说明](README.md#可选的本地-qwen3-06b)。
-- [AF-16 双端点对照](README.md#双端点调权演示)待独立审查。AF-17 未启动。
+- 负责人已验收 [AF-16 双端点对照](https://github.com/dazhongzong/agentflow/pull/21)，已合并至 main（8e32824，[主线 CI](https://github.com/dazhongzong/agentflow/actions/runs/49119868973)）。[运行说明](README.md#双端点调权演示)。
+- [AF-17 Agent 辅助治理闭环](docs/ROADMAP.md#af-17-agent-辅助治理闭环)已完成真实 MCP 提案、独立人工审批和双 Qwen 复测，待 GPT 独立审查及负责人验收。
 
 ## 非阻塞遗留风险
 
 - 常规 API 的 Qwen 仅支持显式授权的单进程单槽推理，冷启动计入超时。
-- [Mock 治理演练](docs/GOVERNANCE.md#ubuntu-2404-实测) 使用加速窗口与模拟审批，双 Qwen 也仅在本地模拟双人审批，未做独立人员联合演练。
+- [Mock 治理演练](docs/GOVERNANCE.md#ubuntu-2404-实测) 使用加速窗口与模拟审批，AF-17 联合演示使用同机独立身份。
+- AF-17 首次联调与测试并行时请求超过 2 秒，整窗作废。单独重测通过，根因未确认。
 - AF-16 在 WSL2 复测时一笔账本预留与结算合计 202.42 ms，超过 100 ms 后整窗作废。同配置重测通过，抖动根因未确认。
 - 常规 PostgreSQL、Redis 平台及鉴权集成测试仍未启用 Race Detector，待验证 `PoolSize < MaxActiveConns` 的扩展容量。
 - Redis 错误诊断的脱敏粒度待完善。
