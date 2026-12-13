@@ -1,10 +1,10 @@
 # Project status
 
-Current: AF-00～AF-17 已全部验收合并，核心功能开发结束，不启动 AF-18。展示与开源收尾文档待最终审查，项目许可证待确认。
+Current: AF-00～AF-17 已全部验收合并，项目开发结束，不启动 AF-18。本项目采用 [MIT License](LICENSE)，交付说明见 [收尾 PR](https://github.com/dazhongzong/agentflow/pull/23)。
 
 Last accepted task: [AF-17 Agent 辅助治理闭环](https://github.com/dazhongzong/agentflow/pull/22)
 
-- 合并提交 [cc4583c](https://github.com/dazhongzong/agentflow/commit/cc4583c4ad8a6471bf00e3ba967cbd32c235483a) 的 [main 分支 CI](https://github.com/dazhongzong/agentflow/actions/runs/49123176349) 已通过（make check）。
+- AF-17 合并提交 [cc4583c](https://github.com/dazhongzong/agentflow/commit/cc4583c4ad8a6471bf00e3ba967cbd32c235483a) 的 [main 分支 CI](https://github.com/dazhongzong/agentflow/actions/runs/49123176349) 已通过（make check）。
 - [联合演示](README.md#agent-与人工联合调权)已完成 MCP 提案、独立人工审批与执行、双 Qwen 复测及结果回读。未实测真人回滚。
 
 ## 非阻塞遗留风险

@@ -142,4 +142,4 @@ make qwen
 
 [验收状态与已知风险](STATUS.md) · [验证范围](docs/TESTING.md) · [升级说明](docs/UPGRADE.md)
 
-项目许可证待负责人确认。仓库不附带模型权重，第三方组件和模型各自适用其原有许可。
+本项目采用 [MIT License](LICENSE)。仓库不附带模型权重，第三方组件和模型各自适用其原有许可。
