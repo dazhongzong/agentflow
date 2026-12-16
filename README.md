@@ -74,7 +74,7 @@ Agent 不在推理请求路径上。提案不会直接改变路由，回滚也�
 
 ## 本地启动
 
-使用 Go 1.27.4、GNU Make 和 Docker Compose。API 需要 PostgreSQL 与 Redis，镜像及连接默认值见 [ADR-0001](docs/adr/0001-initial-decisions.md)。配置见 [.env.example](.env.example)。默认监听 `127.0.0.1:8080`，端口设为 0 时从日志读取实际地址。
+使用 Go 1.27.4、GNU Make 和 Docker Compose。API 需要 PostgreSQL 与 Redis，镜像与连接配置见 [Compose](deploy/compose/compose.yml) 和 [部署约束](docs/ARCHITECTURE.md#部署约束)。配置见 [.env.example](.env.example)。默认监听 `127.0.0.1:8080`，端口设为 0 时从日志读取实际地址。
 
 ```bash
 # 输入本地密码。PostgreSQL 示例 URL 需要 URL 安全的密码。
@@ -129,7 +129,11 @@ make qwen
 ## 验证
 
 - `make check` 验证 Mock 与基础契约，不依赖 Python。只按变更风险选用专项测试。
-- `make governance-demo` 演示[调权与回滚](docs/GOVERNANCE.md)。`make attribution` 和 `make load` 用于[账本与网关实测](docs/tasks/AF-14.md)。
+- `make governance-demo` 演示[调权与回滚](docs/GOVERNANCE.md)。`make attribution` 和 `make load` 用于账本与网关性能复现（见下表）。
+
+### 性能记录
+
+Ubuntu 24.04 历史实测（Mock，不代表真实模型吞吐）：`make load` 的 8/16 组达到 420.87 成功请求/秒，P95 为 26.34 ms。独立的 `make attribution` 以每秒计划 320 笔比较单租户与均匀多租户；单租户采到 844 个锁等待样本，8/32 租户均匀组均为 0。两档合计 10,784 笔已发出全部对账，16 笔未发出。采样不是锁等待次数或精确等待时间；短时实验仅支持热点账户竞争是该负载的重要瓶颈，未改造同步账本。[原始条件与完整数据](https://github.com/dazhongzong/agentflow/blob/1c1a5df391dbbf7b46f7badf58397329d0bc9213/docs/tasks/AF-14.md)。
 
 ## 代码导航
 
@@ -138,8 +142,8 @@ make qwen
 | 请求与流式响应 | [HTTP 接口](internal/httpapi) → [推理编排](internal/gateway) → [实例调度](internal/routing) |
 | 租户隔离和预算 | [鉴权](internal/auth) · [配额](internal/quota) · [账本](internal/billing) · [数据库迁移](migrations) · [接口与计量契约](docs/DATA_AND_API.md) |
 | Agent 能做什么 | [MCP 工具](cmd/mcp) · [人工操作](cmd/govern) · [治理校验](internal/governance) |
-| 如何复现 | [Makefile](Makefile) · [隔离环境脚本](scripts/smoke.sh) · [集成测试](tests/integration) · [演示索引](docs/ROADMAP.md) |
+| 如何复现 | [Makefile](Makefile) · [隔离环境脚本](scripts/smoke.sh) · [集成测试](tests/integration) |
 
-[验收状态与已知风险](STATUS.md) · [验证范围](docs/TESTING.md) · [升级说明](docs/UPGRADE.md)
+[当前状态与已知风险](STATUS.md)
 
 本项目采用 [MIT License](LICENSE)。仓库不附带模型权重，第三方组件和模型各自适用其原有许可。
