@@ -64,3 +64,24 @@ test-db: build build-migrate
 	timeout --kill-after=40s 240s bash scripts/smoke.sh integration "./$(API_BINARY)" "./$(MIGRATE_BINARY)"
 
 check: fmt-check vet test test-race test-db
+
+WEB_COMPOSE = docker compose -p agentflow-web -f deploy/compose/compose.yml -f deploy/compose/web.yml
+.PHONY: web web-stop
+web:
+	CGO_ENABLED=0 GOOS=linux go build -o bin/web-api ./cmd/api
+	CGO_ENABLED=0 GOOS=linux go build -o bin/web-migrate ./cmd/migrate
+	CGO_ENABLED=0 GOOS=linux go build -o bin/web-govern ./cmd/govern
+	chmod 755 bin/web-api bin/web-migrate bin/web-govern
+	tar cf - deploy/compose/Dockerfile bin/web-api bin/web-migrate bin/web-govern migrations | docker build -t agentflow-web:local -f deploy/compose/Dockerfile -
+	$(WEB_COMPOSE) up -d
+	curl --retry 15 --retry-connrefused --retry-delay 1 -fsS "http://127.0.0.1:$${AF_WEB_PORT:-8080}/readyz"
+
+web-stop:
+	$(WEB_COMPOSE) down
+
+.PHONY: web-local
+web-local: build
+	$(WEB_COMPOSE) stop api
+	@AF_DATABASE_URL="postgres://agentflow:$${AF_POSTGRES_PASSWORD}@127.0.0.1:$${AF_POSTGRES_PORT:-5432}/agentflow?sslmode=disable" \
+	AF_REDIS_ADDR="127.0.0.1:$${AF_REDIS_PORT:-6379}" AF_HTTP_ADDR="127.0.0.1:$${AF_WEB_PORT:-8080}" \
+	AF_WEB=1 AF_GOVERNANCE=single-mock AF_QWEN_RESIDENT=1 AF_QUOTA_TPM="$${AF_QUOTA_TPM:-3000}" ./bin/agentflow-api

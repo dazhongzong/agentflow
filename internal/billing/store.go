@@ -147,7 +147,7 @@ func (s *Store) Reserve(ctx context.Context, tenant, id, name, version string) e
 		return ErrInvalid
 	}
 	hold := MockHold
-	if name == model.QwenID {
+	if model.IsQwen(name) {
 		if version != QwenVersion {
 			return ErrInvalid
 		}
@@ -175,7 +175,7 @@ func (s *Store) Reserve(ctx context.Context, tenant, id, name, version string) e
 		if account.Available < hold {
 			return ErrBudget
 		}
-		if name == model.QwenID {
+		if model.IsQwen(name) {
 			// Existing tenants acquire this immutable price on first use.
 			if err := tx.Exec("INSERT INTO price_versions (tenant_id, model, version, input_rate, output_rate) VALUES (?, ?, ?, 2, 8) ON CONFLICT DO NOTHING", tenant, name, version).Error; err != nil {
 				return err

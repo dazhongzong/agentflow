@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AgentFlow · 推理工作台</title><link rel="stylesheet" href="/style.css"><script defer src="/app.js"></script>
+<body>
+<header><strong><i>↗</i> AgentFlow</strong><span id="identity">本地推理网关</span><button hidden id="logout">退出</button></header>
+<main>
+<form id="login">
+<small>AGENTFLOW / CONSOLE</small><h1>推理工作台</h1>
+<p>用一个租户管理模型访问、用量和预算。</p>
+<label>用户名<input id="name" required autocomplete="username" maxlength="64" placeholder="例如 demo_01"></label>
+<label>密码<input type="password" id="password" autocomplete="current-password" minlength="10" required placeholder="至少 10 个字符，最多 72 字节"></label>
+<div class="row"><button class="primary" value="login">登录</button><button value="register">注册并进入</button></div>
+<p>新租户含 100,000 模拟额度，默认开放 Mock。<br>真实模型需由部署者单独授权。</p>
+</form>
+<div hidden id="console">
+<nav><button>模型对话</button><button>API Key</button><button>预算账单</button><button>Agent 治理</button></nav>
+<section>
+<div class="row"><select id="model" aria-label="模型"></select><span id="balance"></span><button id="reset">新对话</button></div>
+<div id="messages"><h1>发起一次推理</h1><p>Mock 用于验证调用和结算。选择已授权的 Qwen 进行真实对话。</p></div>
+<form id="chat"><textarea id="prompt" required placeholder="输入消息，Ctrl + Enter 发送"></textarea>
+<div class="row"><input id="key" type="password" autocomplete="off" placeholder="粘贴本租户业务 Key"><button type="button" id="create">创建并使用 Key</button><button class="primary">发送 ↗</button></div></form>
+</section>
+<section hidden><h2>业务密钥</h2><p>明文仅在签发时显示。轮换会立即停用旧密钥。</p>
+<form id="issue" class="row"><label><input type="checkbox" checked id="read"> 模型列表</label><label><input type="checkbox" checked id="infer"> 推理</label><button class="primary">签发密钥</button></form>
+<div id="keys"></div></section>
+<section hidden><div class="row"><h2>预算账单</h2><button id="refresh">刷新</button></div><div id="account" class="row"></div><p>最近 50 笔 · 模拟额度 · 未知结果保留预留，请勿自动重发。</p><div id="entries"></div></section>
+<section hidden><h2>Agent 治理</h2><p id="userID"></p><p>独立治理凭证 · 当前部署的路由池。请先读取证据，再评估权重。批准与执行仍由独立审批人在终端完成。</p>
+<form id="control"><input type="password" required autocomplete="off" id="grant" placeholder="治理访问令牌">
+<div class="row"><button value="compare_instances">读取路由与证据</button>A<input type="number" min="1" id="a" value="1">B<input type="number" min="1" id="b" value="1"><button value="evaluate_weights">评估</button><button value="submit_proposal" class="primary">提交提案</button></div>
+<div class="row"><input id="change" placeholder="变更 ID"><button value="get_change">查看变更及验证结果</button></div></form><pre id="result"></pre></section>
+</div></main><output hidden id="notice" role="alert"></output>
+<dialog><h2>请保存业务 Key</h2><p>关闭后无法重新查看，已填入对话区。</p><input readonly id="secret"><button id="close">已保存</button></dialog>
+</body></html>

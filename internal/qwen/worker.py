@@ -1,6 +1,7 @@
-"""Offline CPU inference. Only protocol records may go to stdout."""
+"""Offline inference. Only protocol records may go to stdout."""
 import json
 import sys
+import os
 
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer, TextStreamer
@@ -17,14 +18,15 @@ class Stream(TextStreamer):
 
 
 torch.set_num_threads(4)
+device = os.getenv("AF_DEVICE", "cpu")
 path, input_limit, output_limit = sys.argv[1:4]
 tokenizer = AutoTokenizer.from_pretrained(path, local_files_only=True)
 
 
 def load_model():
     return AutoModelForCausalLM.from_pretrained(
-        path, local_files_only=True, use_safetensors=True, dtype=torch.float32,
-    ).eval()
+        path, local_files_only=True, use_safetensors=True, dtype=torch.bfloat16 if device == "cuda" else torch.float32,
+    ).to(device).eval()
 
 
 def generate(messages, model=None):
@@ -38,6 +40,7 @@ def generate(messages, model=None):
         return
     if model is None:
         model = load_model()
+    ids = ids.to(device)
     emit(prompt=n)
     with torch.inference_mode():
         result = model.generate(

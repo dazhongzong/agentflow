@@ -79,25 +79,52 @@ func run(logger *slog.Logger) (err error) {
 		return fmt.Errorf("initialize Mock routing: %w", err)
 	}
 	bindings := map[string]model.Binding{model.MockID: {Upstream: "mock-local", Provider: endpoints}}
-	if tenants := os.Getenv("AF_QWEN_TENANTS"); tenants != "" {
-		provider, err := qwen.New(os.Getenv("AF_QWEN_PYTHON"), os.Getenv("AF_QWEN_DIR"))
+	signals, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	var probes []httpapi.Probe
+	for _, spec := range []struct{ id, prefix string }{{model.QwenID, "AF_QWEN"}, {model.Qwen17ID, "AF_QWEN17"}, {model.Qwen4ID, "AF_QWEN4"}} {
+		tenants := os.Getenv(spec.prefix + "_TENANTS")
+		if tenants == "" {
+			continue
+		}
+		p, err := qwen.New(os.Getenv("AF_QWEN_PYTHON"), os.Getenv(spec.prefix+"_DIR"))
 		if err != nil {
 			return err
 		}
-		bindings[model.QwenID] = model.Binding{Upstream: model.QwenID, Provider: provider}
+		if os.Getenv("AF_QWEN_DEVICE") == "cuda" {
+			p.UseCUDA()
+		}
+		binding := model.Binding{Upstream: spec.id, Provider: p}
+		if os.Getenv("AF_QWEN_RESIDENT") == "1" {
+			workerCtx, cancel := context.WithCancel(signals)
+			defer cancel()
+			timer := time.AfterFunc(2*time.Minute, cancel)
+			w, err := p.Start(workerCtx)
+			if err != nil {
+				timer.Stop()
+				return fmt.Errorf("start %s: %w", spec.id, err)
+			}
+			defer w.Close()
+			// Pay CUDA kernel initialization costs before exposing /readyz.
+			if os.Getenv("AF_QWEN_DEVICE") == "cuda" {
+				_, err = w.Complete(workerCtx, model.CompletionRequest{Model: spec.id, Messages: []model.Message{{Role: "user", Content: "Hi"}}})
+			}
+			if !timer.Stop() || err != nil {
+				return fmt.Errorf("warmup failed for %s", spec.id)
+			}
+			probes = append(probes, httpapi.Probe{Timeout: time.Second, Pinger: w})
+			binding.Provider = w
+		}
+		bindings[spec.id] = binding
 		for _, id := range strings.Split(tenants, ",") {
 			id = strings.ToLower(strings.TrimSpace(id))
 			if !auth.ValidID(id) {
-				return errors.New("invalid AF_QWEN_TENANTS")
+				return fmt.Errorf("invalid %s_TENANTS", spec.prefix)
 			}
-			grants[id] = append(grants[id], model.QwenID)
+			grants[id] = append(grants[id], spec.id)
 		}
 	}
 	models := model.NewRegistry(bindings, grants)
-
-	signals, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
 	database, err := db.Open(signals, cfg.Database)
 	if err != nil {
 		return err
@@ -126,10 +153,11 @@ func run(logger *slog.Logger) (err error) {
 	metrics.TrackPool(endpoints)
 	access, flush := metrics.AccessLogger(os.Stdout)
 	defer flush()
-	router := httpapi.NewObservedRouter(access, &ready, metrics,
+	probes = append(probes,
 		httpapi.Probe{Timeout: cfg.Database.PingTimeout, Pinger: database.SQL},
 		httpapi.Probe{Timeout: cfg.Redis.PingTimeout, Pinger: redisClient},
 	)
+	router := httpapi.NewObservedRouter(access, &ready, metrics, probes...)
 	if err := metrics.RegisterScrape(router, os.Getenv("AF_METRICS_TOKEN")); err != nil {
 		return errors.Join(err, listener.Close())
 	}
@@ -161,6 +189,11 @@ func run(logger *slog.Logger) (err error) {
 	}
 	authService := auth.NewService(auth.NewPostgresStore(database.GORM))
 	httpapi.RegisterAuthRoutes(router, authService)
+	if os.Getenv("AF_WEB") == "1" {
+		if err := httpapi.RegisterWeb(router, database.GORM, models, authService); err != nil {
+			return errors.Join(err, listener.Close())
+		}
+	}
 	httpapi.RegisterInferenceRoutes(router, authService, gateway.NewService(models, 30*time.Second), limiter, billing.New(database.GORM))
 	server := &http.Server{
 		Handler:           router,

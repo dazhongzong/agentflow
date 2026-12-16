@@ -1,5 +1,3 @@
-//go:build integration
-
 package qwen
 
 import (
@@ -16,7 +14,7 @@ import (
 	"github.com/dazhongzong/agentflow/internal/routing"
 )
 
-// Resident owns one sequential worker in the isolated comparison. Never
+// Resident owns one sequential worker for a single model. Never
 // reuse a pipe after an interrupted request: unread output could cross tenants.
 type Resident struct {
 	cmd    *exec.Cmd
@@ -99,3 +97,5 @@ func (w *Resident) OpenStream(ctx context.Context, r model.CompletionRequest) (m
 		w.busy.Store(false)
 	})
 }
+
+func (w *Resident) PingContext(ctx context.Context) error { return w.Probe(ctx) }

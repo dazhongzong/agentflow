@@ -6,7 +6,45 @@
 
 **同一个模型有两个端点，A 变慢时，应该把多少流量交给 B？** 外部 Agent 通过 MCP 查看分流、首内容延迟和剩余容量，引用两窗证据提出调权建议。独立审批人在终端批准并执行，Go 复核权限和版本。Agent 再读取复测结果，解释用户等待是否改善以及是否值得回滚。
 
-[快速体验](#快速体验) · [实测结果](#一次真实调权) · [架构图](#架构图) · [运行常规服务](#本地启动) · [代码导航](#代码导航)
+[Web 工作台](#web-工作台) · [快速体验](#快速体验) · [实测结果](#一次真实调权) · [架构图](#架构图) · [运行常规服务](#本地启动) · [代码导航](#代码导航)
+
+## Web 工作台
+
+Linux 或 WSL 内使用 Go 1.27.4、Docker Engine、Compose v2、Make、tar 和 curl。API 采用 host 网络，仅监听回环地址。以下命令使用独立 Compose 项目和持久卷。首次生成密码后妥善保存，复用卷时沿用同一组密码。
+
+```bash
+export AF_POSTGRES_PASSWORD="$(openssl rand -hex 24)"
+export AF_REDIS_PASSWORD="$(openssl rand -hex 24)"
+make web
+```
+
+打开 [本地工作台](http://127.0.0.1:8080)，注册 → 创建并使用 Key → 保存一次性明文 → 给 Mock 发消息 → 查看预算账单。可用 `AF_WEB_PORT`、`AF_POSTGRES_PORT`、`AF_REDIS_PORT` 更换端口。运行 `make web-stop` 停止，保留数据。容器只打包静态编译的 Go 程序和迁移，页面内嵌，无需 Node。
+
+- 自行启动 API 时用 `AF_WEB=1` 显式开启本地注册。每个新用户名独占一个租户，默认管理员、100,000 模拟额度、仅 Mock。旧 CLI 人员不会被同名注册接管。密码使用 bcrypt，10 至 72 字节。登录签发 1 小时人员凭证并吊销上次登录，退出只撤销当前凭证。页面刷新后需重新登录并粘贴业务 Key。业务 Key 独立管理，支持读模型、推理两项权限和轮换、撤销。
+- 对话提交时锁定发送按钮。外部客户端为每次逻辑调用生成一个 UUID 放在 `Idempotency-Key`，同一调用始终复用。同租户一旦预留成功即占用此键，普通和流式共享。重试仍经过限流，进入账本后重复返回 409（含改参），不缓存回答。按 `X-Ledger-ID` 查账，执行未知时保留预留，禁止自动重发。省略请求头沿用原有行为。
+- 治理页显示人员 ID。部署者确认人员身份后运行 `docker exec agentflow-web-api-1 /web-govern grant <人员UUID> read`，将第二个返回值填入治理页读取 Mock 池证据。需提案时单独授予 `propose`。证据不足时策略会拒绝，独立人工审批、执行、验证沿用[治理流程](docs/GOVERNANCE.md)。普通租户和业务 Key 不具备治理权限。
+
+### 切换到常驻真实模型
+
+先完成上面的注册，复制顶栏租户 UUID。沿用同一终端、数据卷和下文的 Python 环境。按硬件能力选择一档，授权多档会分别加载独立进程。
+
+```bash
+export AF_QWEN_PYTHON="$PWD/bin/qwen-cache/bin/python"
+export AF_QWEN_DIR=/absolute/path/to/Qwen3-0.6B
+export AF_QWEN_TENANTS=替换为租户UUID
+export AF_QWEN_DEVICE=cuda  # NVIDIA 设备 0，BF16。CPU 模式请移除此变量
+make web-local
+```
+
+该命令停止容器 API，前台启动宿主机 API，继续使用 Docker 数据服务。等就绪后登录工作台，选择模型。Ctrl+C 后用 `make web` 恢复容器版。真实模型每档单槽、输入含模板最多 256 tokens、输出最多 32 tokens，超长时请新建对话。CUDA 启动预热，进程中断后就绪检查失败，需重启 API，禁止重放未知请求。所有档位使用相同模拟费率（输入 2、输出 8）。
+
+| 模型 ID | 目录 / 授权变量 | 加载秒 | 首内容 ms | 总耗时秒 | 输出 tokens/s |
+|---|---|---:|---:|---:|---:|
+| qwen3-0.6b | AF_QWEN_DIR / AF_QWEN_TENANTS | 5.801 | 37 | 1.109 | 28.86 |
+| qwen3-1.7b | AF_QWEN17_DIR / AF_QWEN17_TENANTS | 4.910 | 48 | 1.404 | 22.79 |
+| qwen3-4b | AF_QWEN4_DIR / AF_QWEN4_TENANTS | 7.421 | 66 | 1.817 | 17.61 |
+
+WSL2、RTX 5070，依次加载本地 Qwen3 原版 safetensors（支持分片）。运行 `AF_DEVICE=cuda CUDA_VISIBLE_DEVICES=0 "$AF_QWEN_PYTHON" scripts/bench.py "$AF_QWEN_DIR" "$AF_QWEN17_DIR" "$AF_QWEN4_DIR"`，只传已下载的目录。加载为单次进程启动至加载完成，不含预热。固定中文提示，贪心解码，预热一次再取 5 次中位数。首内容按进程首段非空文本，速率按输出 token 数除以整次生成时间，未计入网关或数据库耗时。
 
 ## 快速体验
 
@@ -107,11 +145,11 @@ export AF_QWEN_DIR=/absolute/path/to/Qwen3-0.6B
 make qwen
 ```
 
-正式启动前设置 `AF_QWEN_TENANTS` 为已开通模拟账户的租户 UUID 列表（逗号分隔）。使用该租户业务 Key 调用 `POST /v1/chat/completions`，模型名 `qwen3-0.6b`，可选 `"stream":true`。清空授权列表并重启即可停用，Mock 配置独立。每进程一次只运行一个 CPU 子进程，冷启动计入超时，模型加载不在就绪探针内。
+正式启动前设置 `AF_QWEN_TENANTS` 为已开通模拟账户的租户 UUID 列表（逗号分隔）。使用该租户业务 Key 调用 `POST /v1/chat/completions`，模型名 `qwen3-0.6b`，可选 `"stream":true`。清空授权列表并重启即可停用，Mock 配置独立。默认冷启动模式按模型单槽加载 CPU 子进程，冷启动计入超时。设置 AF_QWEN_RESIDENT=1 开启常驻。
 
 ### 双端点调权演示
 
-沿用上面的环境变量运行 `make qwen-pair`。隔离网关启动两个常驻 CPU 进程，各加载一份相同权重。全程只给 A 的 SSE 请求注入 750 ms 等待，依次测量 A:B 权重 2:1、1:1、回滚至 2:1。两个测试身份分别提案和审批，脚本也会尝试并核验委托凭证无法自批。常规 API 仍用单进程模式。
+沿用上面的环境变量运行 `make qwen-pair`。隔离网关启动两个常驻 CPU 进程，各加载一份相同权重。全程只给 A 的 SSE 请求注入 750 ms 等待，依次测量 A:B 权重 2:1、1:1、回滚至 2:1。两个测试身份分别提案和审批，脚本也会尝试并核验委托凭证无法自批。常规 API 的常驻开关独立配置。
 
 每阶段两个 12 秒窗口，每 2 秒一笔固定请求。查看实际分流、上游首内容 P95（20 ms 桶下界）、网关平均首内容等待和单槽占用率。两窗均需各端点至少两笔成功，调权前检查接收方空闲及实际、预计占用均低于 75%。最后核对 36 笔账本、配额与审计。请在空闲机器运行，单次超过 2 秒会停止。小样本只用于复现治理效果，不代表吞吐能力。
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"sync"
 )
 
 type Message struct {
@@ -43,6 +44,8 @@ type Binding struct {
 }
 
 type Registry struct {
+	mu      sync.RWMutex
+	mock    Binding
 	tenants map[string]map[string]Binding
 }
 
@@ -57,10 +60,12 @@ func NewRegistry(models map[string]Binding, grants map[string][]string) *Registr
 		}
 		tenants[tenant] = allowed
 	}
-	return &Registry{tenants: tenants}
+	return &Registry{tenants: tenants, mock: models[MockID]}
 }
 
 func (r *Registry) IDs(tenant string) []string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	allowed := r.tenants[tenant]
 	ids := make([]string, 0, len(allowed))
 	for id := range allowed {
@@ -71,6 +76,8 @@ func (r *Registry) IDs(tenant string) []string {
 }
 
 func (r *Registry) Lookup(tenant, id string) (Binding, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	binding, ok := r.tenants[tenant][id]
 	return binding, ok
 }
@@ -93,4 +100,21 @@ func (Mock) Complete(ctx context.Context, _ CompletionRequest) (CompletionRespon
 	return CompletionResponse{Content: "Mock response", FinishReason: "stop", Usage: Usage{
 		PromptTokens: 1, CompletionTokens: 2, TotalTokens: 3,
 	}}, nil
+}
+
+const (
+	Qwen17ID = "qwen3-1.7b"
+	Qwen4ID  = "qwen3-4b"
+)
+
+func IsQwen(id string) bool { return id == QwenID || id == Qwen17ID || id == Qwen4ID }
+
+// GrantMock is only called after a demo tenant commits.
+func (r *Registry) GrantMock(tenant string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.tenants[tenant] == nil {
+		r.tenants[tenant] = map[string]Binding{}
+	}
+	r.tenants[tenant][MockID] = r.mock
 }

@@ -311,3 +311,59 @@ func TestGateway(t *testing.T) {
 		}
 	}
 }
+
+func TestWeb(t *testing.T) {
+	t.Setenv("AF_WEB", "1")
+	f := start(t, 4)
+	account := fmt.Sprintf(`{"name":"%s","password":"%s"}`, rand.Text(), rand.Text())
+	var user auth.IssuedOperator
+	check(t, json.Unmarshal(f.expect(t, "POST", "/api/v1/register", "", account, 200), &user))
+	old := user.Credential
+	f.expect(t, "POST", "/api/v1/register", "", account, 409)
+	f.expect(t, "POST", "/api/v1/login", "", strings.Replace(account, `"password":"`, `"password":"x`, 1), 401)
+	check(t, json.Unmarshal(f.expect(t, "POST", "/api/v1/login", "", account, 200), &user))
+	query := "?tenant_id=" + user.TenantID
+	bill := "/api/v1/billing" + query
+	f.expect(t, "GET", bill, old, "", 401)
+	f.expect(t, "GET", bill, f.admin.Credential, "", 404)
+	var key auth.IssuedKey
+	check(t, json.Unmarshal(f.expect(t, "POST", "/api/v1/keys"+query, user.Credential, `{"scopes":["chat:completions"]}`, 201), &key))
+	f.expect(t, "GET", "/v1/models", key.Secret, "", 403)
+	results := make(chan int, 4)
+	for _, body := range []string{ordinary, ordinary, streaming, streaming} {
+		req, err := http.NewRequest("POST", f.url+chat, strings.NewReader(body))
+		check(t, err)
+		req.Header.Set("Authorization", "Bearer "+key.Secret)
+		req.Header.Set("Idempotency-Key", user.UserID)
+		go func() {
+			res, err := f.client.Do(req)
+			if err != nil {
+				results <- 0
+				return
+			}
+			_, _ = io.Copy(io.Discard, res.Body)
+			res.Body.Close()
+			results <- res.StatusCode
+		}()
+	}
+	counts := map[int]int{}
+	for range 4 {
+		counts[<-results]++
+	}
+	if counts[200] != 1 || counts[409] != 3 {
+		t.Fatal(counts)
+	}
+	var got struct {
+		Account billing.Account
+		Rows    []struct {
+			State  string
+			Charge int64
+		}
+	}
+	check(t, json.Unmarshal(f.expect(t, "GET", bill, user.Credential, "", 200), &got))
+	if len(got.Rows) != 1 || got.Rows[0].State != "settled" || got.Account.Held != 0 || got.Account.Spent <= 0 || got.Account.Spent != got.Rows[0].Charge {
+		t.Fatal("duplicate or incomplete accounting")
+	}
+	f.expect(t, "POST", "/api/v1/logout"+query, user.Credential, "{}", 204)
+	f.expect(t, "GET", bill, user.Credential, "", 401)
+}
