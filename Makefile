@@ -81,6 +81,7 @@ web-stop:
 
 .PHONY: web-local
 web-local: build
+	$(WEB_COMPOSE) up -d --wait postgres redis
 	$(WEB_COMPOSE) stop api
 	@AF_DATABASE_URL="postgres://agentflow:$${AF_POSTGRES_PASSWORD}@127.0.0.1:$${AF_POSTGRES_PORT:-5432}/agentflow?sslmode=disable" \
 	AF_REDIS_ADDR="127.0.0.1:$${AF_REDIS_PORT:-6379}" AF_HTTP_ADDR="127.0.0.1:$${AF_WEB_PORT:-8080}" \
