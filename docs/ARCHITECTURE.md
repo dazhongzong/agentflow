@@ -25,13 +25,13 @@ Go module 为 `github.com/dazhongzong/agentflow`。
 
 ## 推理调度边界
 
-常规服务按租户授权模型。Mock 使用实例池，可选的本地 Qwen 通过 CPU 子进程处理请求，单进程单槽，冷启动计入超时。双 Qwen 常驻进程只在[隔离演示](../internal/governance/pair_integration_test.go)装配。演示复用 HTTP 推理接口、Redis 准入和 PostgreSQL 账本，使用测试服务器承载回环请求。
+常规服务按租户授权模型。Mock 使用实例池，本地 Qwen 可用 CPU 或 CUDA，每档单槽。默认冷启动计入超时，常驻模式在开放就绪检查前加载。双端点调权仍限隔离演示。
 
 网关只在可用实例中分流，容量耗尽时拒绝请求。Mock 默认权重 2:1，可切换 `AF_MOCK_ROUTING=least-inflight`。每实例默认 8 槽（配置范围 1–8），在池锁内原子选路并占槽。探测每 5 秒、超时 1 秒；连续失败 3 次后熔断，冷却 10 秒后单请求试探。取消、慢读和容量拒绝不计入熔断；SSE 槽位持有至上游关闭。租户配额另见[接口契约](DATA_AND_API.md#redis)。
 
 ## Gateway 调用链
 
-1. 网关生成 request_id，并校验请求体上限、租户 Key 和模型访问权限。配额与账本使用同租户的服务端请求 ID 保证内部操作幂等。外部 API 暂不接收客户端幂等键。
+1. 网关生成 request_id，并校验请求体上限、租户 Key 和模型访问权限。配额使用独立服务端请求 ID。账本默认沿用该 ID，指定 Idempotency-Key 时按租户和客户端 UUID 防重。
 2. 先由 Redis 原子准入租户配额，再以 PostgreSQL 短事务预留预算。预留确认后，按路由配置、健康和熔断状态分发并预留实例槽位。仅在未输出且明确未执行时允许有限故障转移。
 3. Provider Adapter 普通/流式调用，贯穿 context、上游连接池、首包及总时限；慢客户端有写超时/有界缓冲，禁止无限 goroutine。
 4. SSE 解析/转发：按事件边界处理，不按 TCP read 断言；支持 role、content、finish reason、usage 和 [DONE]。Tool Calling 暂未实现。发送响应头前可返回 HTTP 错误，发送后用约定终止事件；流一旦输出不可透明重试。客户端断开取消上游，结算使用独立有界上下文。

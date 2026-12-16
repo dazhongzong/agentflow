@@ -4,11 +4,12 @@
 | 表 | 核心字段 / 约束 |
 |---|---|
 | tenants, users, memberships | tenant/user/role；membership 唯一 |
+| web_accounts | 独立租户与用户一一对应，外键关联 membership，仅保存 bcrypt 密码摘要 |
 | operator_credentials | user_id、摘要、创建及到期时间、撤销时间 |
 | api_keys | tenant_id, prefix, digest, scopes, status, expires_at；digest unique，轮换支持有限过渡期 |
 | audit_events | tenant_id、操作者或本地 CLI 来源、动作、目标 ID、请求 ID、时间 |
 | route_versions, route_grants, route_changes, route_audit | 治理版本、池级授权、提案审批及审计 |
-| requests, price_versions | 同租户 request ID 与逻辑模型、不可变费率版本；不接收客户端幂等键 |
+| requests, price_versions | 同租户 request ID 与逻辑模型、不可变费率版本；按租户和账本 ID 唯一 |
 | usage_records | 同租户请求按来源最多一条 Provider 证据、一条对账证据，未知用量时 Token 可空 |
 | accounts, reservations, ledger_entries | BIGINT 模拟微单位；同租户请求唯一预留与唯一终态流水，账本追加写入 |
 
@@ -40,9 +41,9 @@ Reserved 表示已冻结。可信 usage 在预留范围内转为 Settled 并退�
 - 模拟余额不足或账户未开立返回 402 insufficient_budget。PG 异常或预算预留应答未知返回 503 billing_unavailable，预留未确认时不调用 Provider。若 SSE 已提交，结算失败发送脱敏 billing_unavailable 或中止连接，省略 DONE。
 - 租户 RPM、TPM 或并发配额超限返回 `429 quota_exceeded`；Redis 异常、重复请求 ID 或预留结果未知返回 `503 quota_unavailable`，且不调用 Provider。所有候选实例不可用或均满载时立即返回 `503 model_unavailable`。实例容量在进程内跨租户共享。
 
-Mock 逻辑模型为 `mock`，启动时从 `AF_MOCK_TENANTS` 读取可访问租户 UUID 列表，缺省无授权。模型列表与调用共用授权，未知或未授权模型均返回 404。上游模型名只在 Provider 请求中使用。
+Mock 逻辑模型为 `mock`，启动时从 `AF_MOCK_TENANTS` 读取可访问租户 UUID 列表，缺省无授权，AF_WEB=1 时另为注册租户开放 Mock。模型列表与调用共用授权，未知或未授权模型均返回 404。上游模型名只在 Provider 请求中使用。
 
-可选模型 `qwen3-0.6b` 由 `AF_QWEN_TENANTS` 独立授权，不参与 Mock 调权。使用本地聊天模板，关闭思考。套模板后输入最多 256 Token，超长在生成前返回 400。输出硬限 32 Token。按上界预留 288 TPM 和 768 模拟微单位，首次预留时绑定不可变费率 `qwen3-local-v1`（输入 2、输出 8）。按输入和新增 Token ID 数结算，包含实际生成的结束标记，独立于 SSE 分片。断流缺乏可信终态时保留预留，不重发。默认 TPM 300，连续调用前检查剩余额度能否覆盖预留。
+可选模型 `qwen3-0.6b`、`qwen3-1.7b`、`qwen3-4b` 分别由 `AF_QWEN_TENANTS`、`AF_QWEN17_TENANTS`、`AF_QWEN4_TENANTS` 独立授权，不参与 Mock 调权。使用本地聊天模板，关闭思考。套模板后输入最多 256 Token，超长在生成前返回 400。输出硬限 32 Token。按上界预留 288 TPM 和 768 模拟微单位，首次预留时绑定不可变费率 `qwen3-local-v1`（输入 2、输出 8）。按输入和新增 Token ID 数结算，包含实际生成的结束标记，独立于 SSE 分片。断流缺乏可信终态时保留预留，不重发。默认 TPM 300，连续调用前检查剩余额度能否覆盖预留。
 
 请求接收 `model`、`messages` 和可选 `stream`（默认 false）。仅流式请求接受 `stream_options.include_usage`。消息仅支持 `system`、`user`、`assistant` 的非空文本，至少一条用户消息。未知字段或不支持的请求返回 400，请求体上限 1 MiB（超限 413），网络读取期限 10 秒（超时 408）。非流式 Provider 调用期限 30 秒（超时 504），客户端取消传递给 Provider。上游错误返回 502。Mock 响应返回固定文本、finish reason 和模拟 usage。
 
@@ -95,3 +96,9 @@ Prometheus 指标以 `agentflow_` 为前缀，不含身份、请求 ID、凭证�
 | quota_cleanup_errors_total、log_dropped_total | Redis 清理未确认次数、访问日志丢弃或写入失败次数。 |
 
 异常定位先看 `sum by (outcome) (rate(agentflow_chat_requests_total[5m]))`。429 核对租户配额，503 按 quota_unavailable、model_unavailable、billing_unavailable 区分处理。结合时钟水位、清理错误、各阶段耗时、冻结额和请求 ID 验证原因。未知结果遵循上述人工对账约束。指标为进程内统计和独立时刻快照，不能依此执行自动退款或策略变更。
+
+## 本地工作台与请求防重
+
+- `AF_WEB=1` 开启 `POST /api/v1/register` 和 `POST /api/v1/login`。提交 JSON 的 name、password，返回 tenant_id、user_id、credential 和 expires_at。注册在同一事务内创建人员、租户、管理员关系、凭证与模拟预算。登录替换当前人员凭证。
+- `GET /api/v1/billing?tenant_id=…` 和 `POST /api/v1/logout?tenant_id=…` 使用管理员 Bearer 凭证。前者返回本租户余额、已授权模型和最近 50 笔请求，后者撤销当前凭证。
+- `POST /v1/chat/completions` 可选单个 UUID 格式的 `Idempotency-Key`。按租户将小写 UUID 加 `idem-` 前缀作为账本 ID，在响应头 `X-Ledger-ID` 返回。一次预留成功后同键任何参数均不能再次推理，重复到达账本返回 409。Redis 限流仍按每次独立请求执行。可选 `X-Tenant-ID` 必须与业务 Key 对应的租户相符。
