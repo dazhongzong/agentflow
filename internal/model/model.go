@@ -111,6 +111,9 @@ func IsQwen(id string) bool { return id == QwenID || id == Qwen17ID || id == Qwe
 
 // GrantMock is only called after a demo tenant commits.
 func (r *Registry) GrantMock(tenant string) {
+	if r.mock.Provider == nil {
+		return
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.tenants[tenant] == nil {

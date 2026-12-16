@@ -37,7 +37,7 @@ func RegisterWeb(r *gin.Engine, db *gorm.DB, models *model.Registry, service *au
 	for _, id := range ids {
 		models.GrantMock(id)
 	}
-	for path, file := range map[string]string{"/": "index.html", "/app.js": "app.js", "/style.css": "style.css"} {
+	for path, file := range map[string]string{"/": "index.html", "/app.js": "app.js", "/stream.mjs": "stream.mjs", "/style.css": "style.css"} {
 		data, err := assets.ReadFile("web/" + file)
 		if err != nil {
 			return err
@@ -45,7 +45,7 @@ func RegisterWeb(r *gin.Engine, db *gorm.DB, models *model.Registry, service *au
 		r.GET(path, func(c *gin.Context) {
 			c.Header("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
 			c.Header("Cache-Control", "no-store")
-			c.Data(200, map[string]string{"/": "text/html; charset=utf-8", "/app.js": "text/javascript; charset=utf-8", "/style.css": "text/css"}[path], data)
+			c.Data(200, map[string]string{"/": "text/html; charset=utf-8", "/app.js": "text/javascript; charset=utf-8", "/stream.mjs": "text/javascript; charset=utf-8", "/style.css": "text/css"}[path], data)
 		})
 	}
 	limit := rate.NewLimiter(3, 8)

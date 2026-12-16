@@ -96,22 +96,11 @@ func run(logger *slog.Logger) (err error) {
 		}
 		binding := model.Binding{Upstream: spec.id, Provider: p}
 		if os.Getenv("AF_QWEN_RESIDENT") == "1" {
-			workerCtx, cancel := context.WithCancel(signals)
-			defer cancel()
-			timer := time.AfterFunc(2*time.Minute, cancel)
-			w, err := p.Start(workerCtx)
+			w, err := p.Manage(signals, spec.id, logger)
 			if err != nil {
-				timer.Stop()
 				return fmt.Errorf("start %s: %w", spec.id, err)
 			}
 			defer w.Close()
-			// Pay CUDA kernel initialization costs before exposing /readyz.
-			if os.Getenv("AF_QWEN_DEVICE") == "cuda" {
-				_, err = w.Complete(workerCtx, model.CompletionRequest{Model: spec.id, Messages: []model.Message{{Role: "user", Content: "Hi"}}})
-			}
-			if !timer.Stop() || err != nil {
-				return fmt.Errorf("warmup failed for %s", spec.id)
-			}
 			probes = append(probes, httpapi.Probe{Timeout: time.Second, Pinger: w})
 			binding.Provider = w
 		}

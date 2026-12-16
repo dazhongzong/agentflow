@@ -101,7 +101,7 @@ Prometheus 指标以 `agentflow_` 为前缀，不含身份、请求 ID、凭证�
 
 - `AF_WEB=1` 开启 `POST /api/v1/register` 和 `POST /api/v1/login`。提交 JSON 的 name、password，返回 tenant_id、user_id、credential 和 expires_at。注册在同一事务内创建人员、租户、管理员关系、凭证与模拟预算。登录替换当前人员凭证。
 - `GET /api/v1/billing?tenant_id=…` 和 `POST /api/v1/logout?tenant_id=…` 使用管理员 Bearer 凭证。前者返回本租户余额、已授权模型和最近 50 笔请求，后者撤销当前凭证。
-- `POST /v1/chat/completions` 可选单个 UUID 格式的 `Idempotency-Key`。按租户将小写 UUID 加 `idem-` 前缀作为账本 ID，在响应头 `X-Ledger-ID` 返回。一次预留成功后同键任何参数均不能再次推理，重复到达账本返回 409。Redis 限流仍按每次独立请求执行。可选 `X-Tenant-ID` 必须与业务 Key 对应的租户相符。
+- `POST /v1/chat/completions` 可选单个 UUID 格式的 `Idempotency-Key`。按租户将小写 UUID 加 `idem-` 前缀作为账本 ID，在响应头 `X-Ledger-ID` 返回。一次预留成功后同键任何参数均不能再次推理，重复到达账本返回 409。Redis 限流仍按每次独立请求执行。模型列表和对话接口如携带 `X-Tenant-ID`，必须只有一个值且和业务 Key 对应租户一致。重复或不匹配返回 403。
 
 ### 平台管理
 

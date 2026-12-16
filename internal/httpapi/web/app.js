@@ -1,4 +1,4 @@
-"use strict";
+import {readChat} from "./stream.mjs";
 const $ = id => document.getElementById(id);
 let session, historyItems = [], evidence, timer;
 function report(error) {
@@ -52,8 +52,9 @@ $("login").onsubmit = e => {
   form.inert = true;
   run(e.submitter, async () => {
     session = await api("/api/v1/" + e.submitter.value, {name:$("name").value.trim(), password:$("password").value});
-    $("identity").textContent = $("name").value + " · 管理员 · " + session.tenant_id;
+    $("identity").textContent = $("name").value + " · 租户 ID · " + session.tenant_id;
     $("userID").textContent = "人员 ID · " + session.user_id;
+    $("copyID").onclick = () => run($("copyID"),async()=>{await navigator.clipboard.writeText(session.user_id);$("copyID").textContent="已复制人员 ID";});
     form.reset();
     form.hidden = true;
     $("logout").hidden = $("console").hidden = false;
@@ -87,7 +88,8 @@ async function billing() {
   const {account, rows, models, platform, paused} = await admin("billing");
   $("platform").hidden = !platform;
   const previous = $("model").value;
-  $("model").replaceChildren(...(models || []).map(m => new Option(m,m,false,m === previous)));
+  if (!activeChat) $("model").replaceChildren(...(models || []).map(m => new Option(m,m,false,m === previous)));
+  if (previous && previous !== $("model").value) historyItems = [];
   $("balance").textContent = paused ? "租户已暂停推理" : !models?.length ? "暂无可用模型" : "可用额度 " + account.Available.toLocaleString();
   $("account").replaceChildren(...["初始","可用","预留","已消费"].map((label,i) =>
     element("article", label + "\n" + [account.Initial,account.Available,account.Held,account.Spent][i].toLocaleString())));
@@ -129,33 +131,74 @@ async function keys() {
     [k.prefix,k.scopes.join(", "),new Date(k.expires_at).toLocaleString(),k.status,
     k.status === "active" ? action(k,"rotate","轮换") : "", k.status !== "revoked" ? action(k,"revoke","撤销") : ""]));
 }
+let activeChat;
 $("reset").onclick = $("model").onchange = () => {
   historyItems = [];
   $("messages").replaceChildren();
 };
-$("prompt").onkeydown = e => { if (e.ctrlKey && e.key === "Enter") $("chat").requestSubmit($("chat").querySelector("button.primary")); };
+$("prompt").onkeydown = e => {
+  if (e.ctrlKey && e.key === "Enter" && !activeChat) {
+    e.preventDefault();
+    $("chat").requestSubmit($("send"));
+  }
+};
+$("stop").onclick = () => activeChat?.abort();
+
+async function streamChat(model,messages,token,id,signal,onText) {
+  const response = await fetch("/v1/chat/completions",{
+    method:"POST",redirect:"error",cache:"no-store",signal,
+    headers:{"Content-Type":"application/json",Accept:"text/event-stream",
+      Authorization:"Bearer "+token,"Idempotency-Key":id,"X-Tenant-ID":session.tenant_id},
+    body:JSON.stringify({model,messages,stream:true,stream_options:{include_usage:true}})
+  });
+  if (!response.ok) {
+    const body = await response.json().catch(()=>null);
+    const hint = {400:"请检查输入长度或新建对话",401:"密钥失效或租户已暂停",402:"可用预算不足",
+      403:"业务 Key 无推理权限或租户不匹配",404:"模型未授权",409:"该请求已预留，请勿重复提交",
+      429:"超过配额或并发上限",503:"模型或依赖暂不可用",504:"上游超时"};
+    throw Error((hint[response.status] || "推理失败")+" · "+(body?.error?.code || response.status));
+  }
+  if (!response.headers.get("content-type")?.startsWith("text/event-stream") || !response.body)
+    throw Error("响应不是 SSE 流");
+  return readChat(response.body,model,onText);
+}
+
 $("chat").onsubmit = e => {
   e.preventDefault();
-  run(e.submitter,async () => {
+  if (activeChat) return;
+  run($("send"),async () => {
     const content = $("prompt").value.trim(), token = $("key").value.trim(), model = $("model").value;
     if (!token || !content || !model) throw Error("请选择模型并填写消息和业务 Key");
     const id = crypto.randomUUID(), box = $("messages");
     const messages = [...historyItems,{role:"user",content}];
-    if (!historyItems.length) box.replaceChildren();
-    const status = element("article","正在推理…");
-    box.append(element("article",content,"user"),status);
+    if (!box.querySelector("article")) box.replaceChildren();
+    const status = element("article","等待首段内容…"), meta = element("p",model+" · idem-"+id);
+    box.append(element("article",content,"user"),status,meta);
     box.scrollTop = box.scrollHeight;
     $("prompt").value = "";
     $("reset").disabled = $("model").disabled = true;
+    $("stop").hidden = false;
+    const controller = activeChat = new AbortController();
+    const deadline = setTimeout(()=>controller.abort(new DOMException("超时","TimeoutError")),130000);
+    let partial = false;
     try {
-      const result = await api("/v1/chat/completions",{model,messages},token,{"Idempotency-Key":id,"X-Tenant-ID":session.tenant_id});
-      const reply = result.choices[0].message;
-      historyItems = [...messages,reply];
-      status.textContent = reply.content;
-      box.append(element("p",model+" · "+result.usage.total_tokens+" tokens · idem-"+id));
+      const result = await streamChat(model,messages,token,id,controller.signal,text=>{
+        partial = true;
+        status.textContent = text;
+        box.scrollTop = box.scrollHeight;
+      });
+      if (result.text) historyItems = [...messages,{role:"assistant",content:result.text}];
+      else status.textContent = "模型未返回文本";
+      meta.textContent += " · "+result.usage.total_tokens+" tokens"+(result.finish==="length"?" · 达到输出上限":"");
     } catch (err) {
-      status.textContent = err.message+" · idem-"+id+"\n请核对账单，未自动重发。";
+      const reason = controller.signal.aborted ? (controller.signal.reason.name==="TimeoutError"?"请求超时":"已停止接收")
+        : err instanceof TypeError ? "网络或数据流中断" : err instanceof SyntaxError ? "流数据解析失败" : err.message;
+      if (!partial) status.textContent = reason;
+      meta.textContent += " · "+reason+"。本轮未加入上下文，未自动重发。请按账本 ID 核对结算或预留。";
     } finally {
+      clearTimeout(deadline);
+      $("stop").hidden = true;
+      activeChat = null;
       $("reset").disabled = $("model").disabled = false;
       box.scrollTop = box.scrollHeight;
       await billing();

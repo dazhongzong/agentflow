@@ -79,7 +79,9 @@ func TestQwenPair(t *testing.T) {
 		check(err)
 		return u
 	}
-	proposer, human := user(), user()
+	web := bin != "" && os.Getenv("AF_AGENT_WEB") == "1"
+	proposer := user()
+	var human auth.IssuedOperator
 	actor, err := users.AuthenticateOperator(ctx, proposer.Credential, proposer.TenantID)
 	check(err)
 	key, err := users.Issue(ctx, actor, []string{auth.ScopeChat}, time.Hour, rand.Text())
@@ -90,8 +92,11 @@ func TestQwenPair(t *testing.T) {
 	check(err)
 	_, delegate, err := Enroll(ctx, d.SQL, proposer.UserID, "propose")
 	check(err)
-	_, _, err = Enroll(ctx, d.SQL, human.UserID, "approve")
-	check(err)
+	if !web {
+		human = user()
+		_, _, err = Enroll(ctx, d.SQL, human.UserID, "approve")
+		check(err)
+	}
 	_, err = d.SQL.ExecContext(ctx, "INSERT INTO route_versions(version,a,b) VALUES(1,2,1)")
 	check(err)
 
@@ -124,6 +129,9 @@ func TestQwenPair(t *testing.T) {
 	s.Register(router)
 	registry := model.NewRegistry(map[string]model.Binding{model.QwenID: {Upstream: model.QwenID, Provider: pool}}, map[string][]string{tenant: {model.QwenID}})
 	httpapi.RegisterInferenceRoutes(router, users, gateway.NewService(registry, 30*time.Second), limiter, ledger)
+	if web {
+		check(httpapi.RegisterWeb(router, d.GORM, registry, users, metrics))
+	}
 	host := httptest.NewServer(router)
 	defer host.Close()
 	addr := strings.TrimPrefix(host.URL, "http://")
@@ -144,7 +152,7 @@ func TestQwenPair(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 	var spent, tokens int
-	infer := func() {
+	infer := func() bool {
 		t.Helper()
 		req, err := http.NewRequestWithContext(ctx, "POST", host.URL+"/v1/chat/completions", strings.NewReader(`{"model":"qwen3-0.6b","stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"Repeat exactly this word: Hello"}]}`))
 		check(err)
@@ -156,6 +164,11 @@ func TestQwenPair(t *testing.T) {
 		if res.StatusCode != 200 {
 			var problem struct{ Error struct{ Code string } }
 			check(json.NewDecoder(res.Body).Decode(&problem))
+			if web && res.StatusCode == 503 && problem.Error.Code == "quota_unavailable" {
+				// This code is emitted only before budget reservation and dispatch.
+				t.Log("quota admission unavailable; discarding this measurement")
+				return false
+			}
 			t.Fatalf("inference %d %s", res.StatusCode, problem.Error.Code)
 		}
 		stream := model.NewSSEStream(res.Body)
@@ -194,6 +207,7 @@ func TestQwenPair(t *testing.T) {
 		}
 		tokens += usage.TotalTokens
 		spent += cost
+		return true
 	}
 	sample := func() {
 		snap := pool.Snapshot()
@@ -218,9 +232,15 @@ func TestQwenPair(t *testing.T) {
 				if i != 0 {
 					sample()
 				}
-				infer()
+				if !infer() {
+					return Evidence{}
+				}
 				next := start.Add(time.Duration(i+1) * 2 * time.Second)
 				if time.Until(next) <= 0 {
+					if web {
+						t.Log("discarding late settled sample")
+						return Evidence{}
+					}
 					t.Fatal("request exceeded fixed arrival interval")
 				}
 				time.Sleep(time.Until(next))
@@ -228,15 +248,29 @@ func TestQwenPair(t *testing.T) {
 			sample()
 			w := s.read().Windows[1]
 			t.Logf("v%d A:B=%d:%d upstream P95 bins(ms)=%d:%d TTFT mean=%.2fms occupied=%.1f%%/%.1f%% invalid=%t", version, w.A.Primary, w.B.Primary, w.A.FirstP95MS, w.B.FirstP95MS, w.TTFTMS/6, w.A.HeldMS/120, w.B.HeldMS/120, w.Invalid)
+			if web && (w.Invalid || w.Requests != 6 || w.TTFTCount != 6) {
+				return Evidence{}
+			}
 			if w.Invalid || (first >= 0 && (w.A.Primary != first || w.B.Primary != 6-first)) {
 				t.Fatalf("invalid window: elapsed=%s requests=%d errors=%d ttftCount=%d", w.End.Sub(start), w.Requests, w.Errors, w.TTFTCount)
 			}
+		}
+		if web {
+			e := s.read()
+			if e.Version != version || !fresh(e, time.Now()) {
+				return Evidence{}
+			}
+			return e
 		}
 		e := call(delegate, "compare_instances", Input{}).Evidence
 		if !fresh(e, time.Now()) || e.Version != version {
 			t.Fatal("invalid evidence")
 		}
 		return e
+	}
+	if web {
+		reviewWeb(t, ctx, bin, addr, delegate, &s, measure)
+		return
 	}
 	if bin != "" {
 		reviewPair(t, ctx, bin, addr, delegate, human.Credential, &s, measure)

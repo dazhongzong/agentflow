@@ -85,17 +85,21 @@ func (w *Resident) OpenStream(ctx context.Context, r model.CompletionRequest) (m
 		return nil, routing.ErrUnavailable
 	}
 	stop := context.AfterFunc(ctx, w.Close)
-	defer stop()
+	endOpen := sync.OnceFunc(func() {
+		if !stop() {
+			w.Close()
+		}
+	})
+	defer endOpen()
 	if err := json.NewEncoder(w.input).Encode(r.Messages); err != nil {
 		w.Close()
 		return nil, model.ErrInvalidStream
 	}
 	return open(w.lines, func(clean bool) {
+		endOpen()
 		if !clean {
 			w.Close()
 		}
 		w.busy.Store(false)
 	})
 }
-
-func (w *Resident) PingContext(ctx context.Context) error { return w.Probe(ctx) }

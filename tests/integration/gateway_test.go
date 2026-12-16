@@ -332,6 +332,35 @@ func TestWeb(t *testing.T) {
 	var key auth.IssuedKey
 	check(t, json.Unmarshal(f.expect(t, "POST", "/api/v1/keys"+query, user.Credential, `{"scopes":["chat:completions"]}`, 201), &key))
 	f.expect(t, "GET", "/v1/models", key.Secret, "", 403)
+	// A tenant hint must not be ambiguous, on either inference route.
+	send := func(path, secret string, tenants, ids []string, want int) {
+		t.Helper()
+		method, body := "POST", ordinary
+		if path != chat {
+			method, body = "GET", ""
+		}
+		req, err := http.NewRequest(method, f.url+path, strings.NewReader(body))
+		check(t, err)
+		req.Header.Set("Authorization", "Bearer "+secret)
+		for _, v := range tenants {
+			req.Header.Add("X-Tenant-ID", v)
+		}
+		for _, v := range ids {
+			req.Header.Add("Idempotency-Key", v)
+		}
+		res, err := f.client.Do(req)
+		check(t, err)
+		defer res.Body.Close()
+		_, err = io.Copy(io.Discard, res.Body)
+		check(t, err)
+		if res.StatusCode != want {
+			t.Fatalf("got %d want %d", res.StatusCode, want)
+		}
+	}
+	send("/v1/models", f.key.Secret, []string{user.TenantID}, nil, 403)
+	send(chat, key.Secret, []string{user.TenantID, f.admin.TenantID}, nil, 403)
+	send(chat, key.Secret, nil, []string{user.UserID, user.UserID}, 400)
+	send(chat, key.Secret, nil, []string{"not-a-uuid"}, 400)
 	results := make(chan int, 4)
 	for _, body := range []string{ordinary, ordinary, streaming, streaming} {
 		req, err := http.NewRequest("POST", f.url+chat, strings.NewReader(body))
@@ -356,6 +385,9 @@ func TestWeb(t *testing.T) {
 	if counts[200] != 1 || counts[409] != 3 {
 		t.Fatal(counts)
 	}
+	send(chat, key.Secret, nil, []string{strings.ToUpper(user.UserID)}, 409)
+	f.open(t)
+	send(chat, f.key.Secret, []string{f.admin.TenantID}, []string{user.UserID}, 200)
 	var got struct {
 		Account billing.Account
 		Rows    []struct {

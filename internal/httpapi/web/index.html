@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>AgentFlow · 推理工作台</title><link rel="stylesheet" href="/style.css"><script defer src="/app.js"></script>
+<title>AgentFlow · 推理工作台</title><link rel="stylesheet" href="/style.css"><script type="module" src="/app.js"></script>
 <body>
 <header><strong><i>↗</i> AgentFlow</strong><span id="identity">本地推理网关</span><button hidden id="logout">退出</button></header>
 <main>
@@ -19,7 +19,7 @@
 <div class="row"><select id="model" aria-label="模型"></select><span id="balance"></span><button id="reset">新对话</button></div>
 <div id="messages"><h1>发起一次推理</h1><p>Mock 用于验证调用和结算。选择已授权的 Qwen 进行真实对话。</p></div>
 <form id="chat"><textarea id="prompt" required placeholder="输入消息，Ctrl + Enter 发送"></textarea>
-<div class="row"><input id="key" type="password" autocomplete="off" placeholder="粘贴本租户业务 Key"><button type="button" id="create">创建并使用 Key</button><button class="primary">发送 ↗</button></div></form>
+<div class="row"><input id="key" type="password" autocomplete="off" placeholder="粘贴本租户业务 Key"><button type="button" id="create">创建并使用 Key</button><button id="stop" type="button" hidden>停止生成</button><button id="send" class="primary">发送 ↗</button></div></form>
 </section>
 <section hidden><h2>业务密钥</h2><p>明文仅在签发时显示。轮换会立即停用旧密钥。</p>
 <form id="issue" class="row"><label><input type="checkbox" checked id="read"> 模型列表</label><label><input type="checkbox" checked id="infer"> 推理</label><button class="primary">签发密钥</button></form>
@@ -27,7 +27,7 @@
 <section hidden><div class="row"><h2>预算账单</h2><button id="refresh">刷新</button></div><div id="account" class="row"></div><p>最近 50 笔 · 模拟额度 · 未知结果保留预留，请勿自动重发。</p><div id="entries"></div></section>
 <section hidden>
 <small>GOVERNANCE / 共享路由池</small>
-<h2>Agent 治理中心</h2><p id="userID"></p>
+<h2>Agent 治理中心</h2><div class="row"><p id="userID"></p><button id="copyID">复制人员 ID</button></div>
 <div class="row"><button id="agentMode" class="primary">Agent 委托</button><button id="reviewMode">人工审批</button></div>
 <form id="control">
 <div id="proposal">

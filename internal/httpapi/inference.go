@@ -60,10 +60,6 @@ func (api inferenceAPI) list(c *gin.Context) {
 func (api inferenceAPI) complete(c *gin.Context) {
 	ctx := c.Request.Context()
 	principal, _ := InferencePrincipal(ctx)
-	if tenant := c.GetHeader("X-Tenant-ID"); tenant != "" && tenant != principal.TenantID {
-		writeAuthError(c, auth.ErrForbidden)
-		return
-	}
 	body := http.MaxBytesReader(c.Writer, c.Request.Body, inferenceBodyLimit)
 	call, err := api.service.Prepare(principal.TenantID, body)
 	if err != nil {
