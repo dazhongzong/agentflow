@@ -24,3 +24,19 @@ article.user{background:#def5ec;margin-left:12%}
 #notice{position:fixed;bottom:15px;left:50%;transform:translateX(-50%);background:#802c32;color:white;padding:12px 20px;border-radius:10px}
 #entries,#keys{overflow:auto}table{border-collapse:collapse;width:100%;font-size:14px}td,th{text-align:left;padding:13px 8px;white-space:nowrap;border-bottom:1px solid #e4edf0}
 @media(max-width:600px){nav button{padding:7px;font-size:13px}main{margin-top:16px}header span{order:3;font-size:11px}#account article{min-width:42%}}
+[hidden]{display:none!important}
+.spaces{display:flex;gap:8px;margin-bottom:22px;flex-wrap:wrap}
+.spaces button:not(.primary){background:transparent;border-color:transparent}
+nav{border-bottom:1px solid #dae2e9;padding-bottom:12px}
+nav .active{background:#dbf0ea;color:#075846;border-color:#dbf0ea}
+.scroll{overflow:auto}
+#charts{display:grid;grid-template-columns:repeat(auto-fit,minmax(196px,1fr));gap:12px}
+#charts article{margin:0;padding:16px}
+#charts strong{display:block;margin-bottom:10px}
+canvas{width:100%;height:92px;display:block}
+#operations h3{margin-top:34px}
+#operations td button{padding:5px 10px}
+#operations td p{font-size:12px;margin:0}
+details{margin-top:18px}
+summary{cursor:pointer}
+@media(max-width:600px){.spaces{gap:2px}.spaces button{padding:8px;font-size:13px}}

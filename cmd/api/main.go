@@ -190,7 +190,7 @@ func run(logger *slog.Logger) (err error) {
 	authService := auth.NewService(auth.NewPostgresStore(database.GORM))
 	httpapi.RegisterAuthRoutes(router, authService)
 	if os.Getenv("AF_WEB") == "1" {
-		if err := httpapi.RegisterWeb(router, database.GORM, models, authService); err != nil {
+		if err := httpapi.RegisterWeb(router, database.GORM, models, authService, metrics); err != nil {
 			return errors.Join(err, listener.Close())
 		}
 	}

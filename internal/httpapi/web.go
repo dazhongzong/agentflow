@@ -4,7 +4,10 @@ import (
 	"context"
 	"crypto/rand"
 	"embed"
+	"errors"
 	"net/http"
+	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -20,9 +23,13 @@ import (
 //go:embed web/*
 var assets embed.FS
 
-func RegisterWeb(r *gin.Engine, db *gorm.DB, models *model.Registry, service *auth.Service) error {
+func RegisterWeb(r *gin.Engine, db *gorm.DB, models *model.Registry, service *auth.Service, metrics *Metrics) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
+	platformID := strings.ToLower(os.Getenv("AF_PLATFORM_ADMIN_ID"))
+	if platformID != "" && !auth.ValidID(platformID) {
+		return errors.New("invalid AF_PLATFORM_ADMIN_ID")
+	}
 	var ids []string
 	if err := db.WithContext(ctx).Table("web_accounts").Pluck("tenant_id", &ids).Error; err != nil {
 		return err
@@ -105,7 +112,7 @@ func RegisterWeb(r *gin.Engine, db *gorm.DB, models *model.Registry, service *au
 					UserID, TenantID string
 					PasswordHash     []byte
 				}
-				res := db.WithContext(ctx).Raw("SELECT w.* FROM web_accounts w JOIN users u ON u.id=w.user_id JOIN memberships m USING(tenant_id,user_id) WHERE u.name=? AND m.role='admin'", in.Name).Scan(&row)
+				res := db.WithContext(ctx).Raw("SELECT w.* FROM web_accounts w JOIN users u ON u.id=w.user_id JOIN memberships m USING(tenant_id,user_id) WHERE u.name=? AND m.role='admin' AND NOT w.disabled", in.Name).Scan(&row)
 				if res.Error != nil {
 					writeAuthError(c, auth.ErrUnavailable)
 					return
@@ -115,7 +122,14 @@ func RegisterWeb(r *gin.Engine, db *gorm.DB, models *model.Registry, service *au
 					return
 				}
 				var err error
-				issued, err = service.ReissueOperator(ctx, row.TenantID, row.UserID, ttl)
+				err = db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+					var enabled bool
+					if err := tx.Raw("SELECT NOT disabled FROM web_accounts WHERE user_id=? FOR UPDATE", row.UserID).Scan(&enabled).Error; err != nil || !enabled {
+						return auth.ErrUnauthenticated
+					}
+					issued, err = auth.NewService(auth.NewPostgresStore(tx)).ReissueOperator(ctx, row.TenantID, row.UserID, ttl)
+					return err
+				})
 				if err != nil {
 					writeAuthError(c, err)
 					return
@@ -125,6 +139,7 @@ func RegisterWeb(r *gin.Engine, db *gorm.DB, models *model.Registry, service *au
 		})
 	}
 	admin := r.Group("/api/v1", keyAPI{service}.requireOperator)
+	registerPlatform(admin, db, models, platformID, metrics)
 	admin.POST("/logout", func(c *gin.Context) {
 		ctx := c.Request.Context()
 		a := operator(ctx)
@@ -138,6 +153,10 @@ func RegisterWeb(r *gin.Engine, db *gorm.DB, models *model.Registry, service *au
 		ctx := c.Request.Context()
 		tenant := operator(ctx).TenantID
 		var account billing.Account
+		var policy struct {
+			Paused  bool
+			Blocked string
+		}
 		var rows []struct {
 			RequestID, Model, State           string
 			CreatedAt                         time.Time
@@ -146,6 +165,9 @@ func RegisterWeb(r *gin.Engine, db *gorm.DB, models *model.Registry, service *au
 		}
 		err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 			if err := tx.Raw("SELECT initial,available,held,spent FROM accounts WHERE tenant_id=? FOR SHARE", tenant).Take(&account).Error; err != nil {
+				return err
+			}
+			if err := tx.Raw("SELECT paused,array_to_string(blocked,',') AS blocked FROM web_accounts WHERE tenant_id=?", tenant).Scan(&policy).Error; err != nil {
 				return err
 			}
 			return tx.Raw(`SELECT request_id,model,r.created_at,state,amount,charge,input_tokens,output_tokens
@@ -157,7 +179,12 @@ func RegisterWeb(r *gin.Engine, db *gorm.DB, models *model.Registry, service *au
 			writeAuthError(c, auth.ErrUnavailable)
 			return
 		}
-		c.JSON(200, gin.H{"account": account, "rows": rows, "models": models.IDs(tenant)})
+		key := auth.KeyPrincipal{Blocked: policy.Blocked}
+		ids := slices.DeleteFunc(models.IDs(tenant), key.Blocks)
+		if policy.Paused {
+			ids = nil
+		}
+		c.JSON(200, gin.H{"account": account, "rows": rows, "models": ids, "platform": operator(ctx).UserID == platformID, "paused": policy.Paused})
 	})
 	return nil
 }

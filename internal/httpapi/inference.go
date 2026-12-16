@@ -49,6 +49,9 @@ func (api inferenceAPI) list(c *gin.Context) {
 	ids := api.service.Models(principal.TenantID)
 	data := make([]gin.H, 0, len(ids))
 	for _, id := range ids {
+		if principal.Blocks(id) {
+			continue
+		}
 		data = append(data, gin.H{"id": id, "object": "model", "created": 0, "owned_by": "agentflow"})
 	}
 	c.JSON(http.StatusOK, gin.H{"object": "list", "data": data})
@@ -65,6 +68,10 @@ func (api inferenceAPI) complete(c *gin.Context) {
 	call, err := api.service.Prepare(principal.TenantID, body)
 	if err != nil {
 		writeInferenceError(c, err)
+		return
+	}
+	if principal.Blocks(call.Model) {
+		writeError(c, 404, "model_not_found", "model not found")
 		return
 	}
 	o := observed(ctx)

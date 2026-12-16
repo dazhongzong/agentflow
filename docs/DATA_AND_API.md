@@ -102,3 +102,11 @@ Prometheus 指标以 `agentflow_` 为前缀，不含身份、请求 ID、凭证�
 - `AF_WEB=1` 开启 `POST /api/v1/register` 和 `POST /api/v1/login`。提交 JSON 的 name、password，返回 tenant_id、user_id、credential 和 expires_at。注册在同一事务内创建人员、租户、管理员关系、凭证与模拟预算。登录替换当前人员凭证。
 - `GET /api/v1/billing?tenant_id=…` 和 `POST /api/v1/logout?tenant_id=…` 使用管理员 Bearer 凭证。前者返回本租户余额、已授权模型和最近 50 笔请求，后者撤销当前凭证。
 - `POST /v1/chat/completions` 可选单个 UUID 格式的 `Idempotency-Key`。按租户将小写 UUID 加 `idem-` 前缀作为账本 ID，在响应头 `X-Ledger-ID` 返回。一次预留成功后同键任何参数均不能再次推理，重复到达账本返回 409。Redis 限流仍按每次独立请求执行。可选 `X-Tenant-ID` 必须与业务 Key 对应的租户相符。
+
+### 平台管理
+
+`AF_WEB=1` 且设置单个人员 UUID `AF_PLATFORM_ADMIN_ID` 后开放平台管理。以下接口均沿用管理员 Bearer 和 `tenant_id` 查询参数，校验登录者在自身租户的管理员权限和平台指定身份。请求体中的目标租户独立校验。
+
+- `GET /api/v1/platform/overview` 返回用户与租户关系、已部署授权、限制状态、模拟余额和最近的平台操作。不会返回密码摘要、凭证、用户提示词或回答。
+- `GET /api/v1/platform/traffic` 返回已结束的 5 秒窗口。Requests 包含错误，Errors 为非成功结果，TotalMS 为处理总耗时，Output 为可信用量的输出 token。
+- `POST /api/v1/platform/policy` 接收 `{"tenant":"目标租户UUID","resource":"mock","blocked":true}`。resource 为 login、inference 或目标已授权模型名。限制写入 web_accounts，与 platform_audit 同事务提交。禁止修改自己的 Web 账户。启停只影响后续鉴权，不中断已获准的请求，不更改预算和历史账本。

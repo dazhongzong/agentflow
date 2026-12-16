@@ -57,7 +57,7 @@ $("login").onsubmit = e => {
     form.reset();
     form.hidden = true;
     $("logout").hidden = $("console").hidden = false;
-    document.querySelector("nav button").click();
+    show(0);
   }).finally(() => form.inert = false);
 };
 $("logout").onclick = () => run($("logout"), async () => {
@@ -65,17 +65,30 @@ $("logout").onclick = () => run($("logout"), async () => {
   location.replace("/");
 });
 const tabs = [...document.querySelectorAll("nav button")];
-tabs.forEach((btn,i) => btn.onclick = () => {
+const spaces = [$("desk"),$("govern"),$("platform")];
+let polling;
+function show(i) {
+  clearInterval(polling);
+  document.querySelector("nav").hidden = i >= 3;
+  spaces.forEach((b,j) => b.classList.toggle("primary", j === Math.max(0,i-2)));
   tabs.forEach((b,j) => b.classList.toggle("active",i === j));
   document.querySelectorAll("section").forEach((s,j) => s.hidden = i !== j);
   if (i === 1) keys().catch(report);
   if (i === 0 || i === 2) billing().catch(report);
-});
+  if (i === 4) {
+    overview().catch(report);
+    traffic().catch(report);
+    polling = setInterval(() => {if (!document.hidden) traffic().catch(report)},5000);
+  }
+}
+tabs.forEach((b,i) => b.onclick = () => show(i));
+spaces.forEach((b,i) => b.onclick = () => show([0,3,4][i]));
 async function billing() {
-  const {account, rows, models} = await admin("billing");
+  const {account, rows, models, platform, paused} = await admin("billing");
+  $("platform").hidden = !platform;
   const previous = $("model").value;
-  $("model").replaceChildren(...models.map(m => new Option(m,m,false,m === previous)));
-  $("balance").textContent = "可用额度 " + account.Available.toLocaleString();
+  $("model").replaceChildren(...(models || []).map(m => new Option(m,m,false,m === previous)));
+  $("balance").textContent = paused ? "租户已暂停推理" : !models?.length ? "暂无可用模型" : "可用额度 " + account.Available.toLocaleString();
   $("account").replaceChildren(...["初始","可用","预留","已消费"].map((label,i) =>
     element("article", label + "\n" + [account.Initial,account.Available,account.Held,account.Spent][i].toLocaleString())));
   table("entries",["时间","模型","状态","输入 / 输出","预留","实扣","账本 ID"],(rows || []).map(r =>
@@ -149,20 +162,152 @@ $("chat").onsubmit = e => {
     }
   });
 };
+let reviewing = false, reviewed;
+function clearReview() {
+  reviewed = evidence = null;
+  $("decisions").hidden = true;
+  for (const id of ["routeSummary","changeSummary","windows","result"]) $(id).replaceChildren();
+}
+function mode(human) {
+  clearReview();
+  reviewing = human;
+  $("proposal").hidden = $("grant").disabled = $("a").disabled = $("b").disabled = human;
+  $("reviewInfo").hidden = !human;
+  $("agentMode").classList.toggle("primary",!human);
+  $("reviewMode").classList.toggle("primary",human);
+  $("grant").value = "";
+}
+$("agentMode").onclick = () => mode(false);
+$("reviewMode").onclick = () => mode(true);
+$("change").oninput = $("grant").oninput = clearReview;
+function routeView(data) {
+  const c = data.Change, route = data.Route;
+  const instances = route.Instances.map(i => i.ID+" · 权重 "+i.Weight+" · 槽位 "+i.Inflight+"/"+i.Capacity+" · "+(i.Healthy ? "健康":"异常"));
+  $("routeSummary").replaceChildren(element("article",["生效 v"+route.Version+" / 目标 v"+data.Target,...instances,data.Reason || ""].join("\n")));
+  const windows = [];
+  for (const [label,ev] of [["提案",c?.Evidence],["最新",data.Evidence]]) {
+    if (!ev?.ID) continue;
+    for (const w of ev.Windows) windows.push([label,new Date(w.End).toLocaleTimeString(),w.A.Success+" / "+w.B.Success,w.A.FirstP95MS+" / "+w.B.FirstP95MS,w.A.Peak+" / "+w.B.Peak,w.Errors,w.Invalid?"无效":"有效"]);
+  }
+  table("windows",["证据","窗口结束","成功 A/B","首内容 P95 ms","峰值槽位","错误","状态"],windows);
+  $("changeSummary").replaceChildren();
+  $("decisions").hidden = true;
+  if (c) {
+    $("change").value = c.ID;
+    const state = c.Verification ? "已验证 · "+c.Verification.Result : c.Applied ? "已执行 v"+c.Applied : c.Rejected ? "已拒绝" : c.Approved ? "已批准":"待审批";
+    $("changeSummary").append(element("article",[
+      state+" · "+c.ID,"基线 v"+c.Base+" → A:B = "+c.A+":"+c.B+" · 回滚 "+c.Rollback+" · 恢复 "+c.Recovery,
+      "提案授权 "+(c.ProposerGrant || "仅审批人可见"),"提案证据 "+c.Evidence.ID+" · 最新 "+data.Evidence.ID,
+      "到期 "+new Date(c.Expires).toLocaleString()
+    ].join("\n")));
+    if (reviewing && c.ProposerGrant && !c.Rejected && !c.Verification) {
+      reviewed = c.ID;
+      $("decisions").hidden = false;
+      for (const b of $("decisions").querySelectorAll("button"))
+        b.hidden = !(c.Applied ? b.value==="verify" : c.Approved ? b.value==="apply" : ["approve","reject"].includes(b.value));
+    }
+  }
+  $("result").textContent = JSON.stringify(data,null,2);
+}
 $("control").onsubmit = e => {
   e.preventDefault();
+  if (!e.submitter || e.currentTarget.inert) return;
+  const form = e.currentTarget;
+  form.inert = true;
+  $("agentMode").disabled = $("reviewMode").disabled = true;
   run(e.submitter,async () => {
-    const action = e.submitter.value;
+    const action = e.submitter.value, id = $("change").value.trim();
     let input = {};
-    if (action === "get_change") input.ID = $("change").value.trim();
-    if (["evaluate_weights","submit_proposal"].includes(action)) {
-      if (!evidence) throw Error("请先读取路由与证据");
+    if (action === "get_change") {
+      clearReview();
+      input.ID = id;
+    } else if (reviewing) {
+      if (!reviewed || reviewed !== id) throw Error("请先读取并核对提案");
+      const phrase = action+" "+id;
+      if (prompt("共享池变更影响所有租户。请输入 "+phrase+" 确认") !== phrase) return;
+      input.ID = id;
+      clearReview();
+    } else if (action === "compare_instances") {
+      clearReview();
+    } else {
+      if (!evidence?.Evidence.ID) throw Error("请先读取有效的两窗证据");
       input = {Base:evidence.Target,Evidence:evidence.Evidence.ID,A:+$("a").value,B:+$("b").value};
       if (action === "submit_proposal") input.Nonce = crypto.randomUUID();
     }
-    const data = await api("/api/v1/admin/routes/"+action,input,$("grant").value.trim());
+    const data = await api("/api/v1/admin/routes/"+action,input,reviewing ? session.credential : $("grant").value.trim());
     if (action === "compare_instances") evidence = data;
-    if (data.Change) $("change").value = data.Change.ID;
-    $("result").textContent = JSON.stringify(data,null,2);
-  });
+    routeView(data);
+  }).finally(() => {form.inert = false; $("agentMode").disabled = $("reviewMode").disabled = false;});
 };
+
+let members = [], fetching = false;
+function policy(user,resource,blocked,label) {
+  if (!user.Web || user.UserID === session.user_id) return "只读";
+  const button = element("button",label);
+  button.onclick = () => run(button,async () => {
+    if (!confirm(user.Name+" · "+user.TenantID+"\n"+label+" "+resource+"？")) return;
+    await admin("platform/policy",{tenant:user.TenantID,resource,blocked:!blocked});
+    await overview();
+  });
+  return button;
+}
+function renderMembers() {
+  const term = $("search").value.toLowerCase().trim();
+  const users = members.filter(u => [u.Name,u.TenantID,u.UserID,u.Slug].some(v => v.toLowerCase().includes(term)));
+  const pair = (title,id) => {
+    const cell = element("div",title);
+    cell.append(element("p",id));
+    return cell;
+  };
+  table("members",["用户名 / 角色","租户","可用 / 预留 / 消费","账户","推理"], users.map(u => [
+    pair(u.Name+" · "+u.Role,u.UserID),pair(u.Slug,u.TenantID),[u.Available,u.Held,u.Spent].join(" / "),
+    policy(u,"login",u.Disabled,u.Disabled?"恢复账户":"停用账户"),
+    policy(u,"inference",u.Paused,u.Paused?"恢复推理":"暂停推理")
+  ]));
+  table("permissions",["用户","租户","模型","实际状态","访问控制"],users.flatMap(u => u.Models.map(model => {
+    const blocked = u.Blocked.split(",").includes(model);
+    return [u.Name,u.Slug,model,u.Disabled || u.Paused ? "账户或租户暂停" : blocked ? "已限制":"允许",
+      policy(u,model,blocked,blocked?"恢复模型":"限制模型")];
+  })));
+}
+$("search").oninput = renderMembers;
+async function overview() {
+  const result = await admin("platform/overview");
+  members = result.users || [];
+  $("limit").textContent = result.more ? "仅显示前 500 条成员关系" : members.length+" 条成员关系";
+  renderMembers();
+  table("audit",["时间","目标租户","操作","操作人员"],(result.audit || []).map(a => [
+    new Date(a.CreatedAt).toLocaleString(),a.TenantID,(a.Blocked?"限制 ":"恢复 ")+a.Resource,a.Actor
+  ]));
+}
+function chart(title,value,series,color) {
+  const card = element("article","");
+  const plot = document.createElement("canvas");
+  plot.width = 420;
+  plot.height = 184;
+  const ctx = plot.getContext("2d"), peak = Math.max(...series,0.001);
+  ctx.fillStyle = color;
+  series.forEach((v,i) => {
+    const h = v ? Math.max(3,170*v/peak) : 1;
+    ctx.fillRect(i*7,180-h,5,h);
+  });
+  card.append(element("span",title),element("strong",value),plot,element("span","5 分钟前 → 当前 · 峰值 "+(Math.max(...series)).toFixed(2)));
+  return card;
+}
+async function traffic() {
+  if (fetching) return;
+  fetching = true;
+  try {
+    const data = await admin("platform/traffic");
+    const sum = k => data.reduce((n,p) => n+p[k],0);
+    const count = sum("Requests");
+    $("interval").textContent = "每 5 秒更新 · 完成请求含拒绝与错误 · 窗口截至 "+new Date((data.at(-1).Start+5)*1000).toLocaleTimeString();
+    $("charts").replaceChildren(
+      chart("完成请求 / 5 秒",count+" 次",data.map(p=>p.Requests),"#076c58"),
+      chart("失败请求 / 5 秒",sum("Errors")+" 次",data.map(p=>p.Errors),"#bc534d"),
+      chart("平均请求耗时",count?(sum("TotalMS")/count).toFixed(1)+" ms":"—",data.map(p=>p.Requests?p.TotalMS/p.Requests:0),"#385db4"),
+      chart("输出吞吐量",(sum("Output")/300).toFixed(2)+" tok/s",data.map(p=>p.Output/5),"#8b5ca6")
+    );
+  } finally { fetching = false; }
+}
+$("reload").onclick = () => run($("reload"),()=>Promise.all([overview(),traffic()]));

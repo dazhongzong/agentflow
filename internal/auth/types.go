@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 )
 
@@ -54,6 +55,7 @@ type IssuedKey struct {
 }
 
 type KeyPrincipal struct {
+	Blocked  string
 	KeyID    string
 	TenantID string
 }
@@ -114,4 +116,9 @@ type Tx interface {
 	LockCurrentCredential(userID string) (string, error)
 	RevokeCredential(id string, now time.Time) error
 	CreateCredential(userID string, digest [32]byte, now, expiresAt time.Time) error
+}
+
+// Blocks checks the deployment's additional restrictions on a Web tenant.
+func (k KeyPrincipal) Blocks(id string) bool {
+	return strings.Contains(","+k.Blocked+",", ","+id+",")
 }

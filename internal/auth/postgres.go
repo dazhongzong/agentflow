@@ -19,12 +19,17 @@ func NewPostgresStore(db *gorm.DB) *PostgresStore {
 }
 
 func (s *PostgresStore) KeyByDigest(ctx context.Context, digest [32]byte) (KeyPrincipal, []string, error) {
-	var key Key
-	err := s.db.WithContext(ctx).Table("api_keys").Select("id", "tenant_id", "scopes").
+	var key struct {
+		Key
+		Blocked string
+	}
+	err := s.db.WithContext(ctx).Table("api_keys AS k").Select("k.id,k.tenant_id,k.scopes,coalesce(array_to_string(w.blocked,','),'') AS blocked").
+		Joins("LEFT JOIN web_accounts w ON w.tenant_id=k.tenant_id").
+		Where("NOT coalesce(w.paused,false) AND NOT coalesce(w.disabled,false)").
 		Where("digest = ? AND expires_at > statement_timestamp()", digest[:]).
 		Where("(status = 'active' OR (status = 'retiring' AND grace_until > statement_timestamp()))").
 		Take(&key).Error
-	return KeyPrincipal{KeyID: key.ID, TenantID: key.TenantID}, key.Scopes, lookupError(err, ErrUnauthenticated)
+	return KeyPrincipal{Blocked: key.Blocked, KeyID: key.ID, TenantID: key.TenantID}, key.Scopes, lookupError(err, ErrUnauthenticated)
 }
 
 func (s *PostgresStore) OperatorByDigest(ctx context.Context, digest [32]byte, tenantID string) (operatorRecord, error) {
@@ -180,4 +185,11 @@ func dbError(err error) error {
 		return ErrConflict
 	}
 	return ErrUnavailable
+}
+
+// CheckAdmin retains the credential and membership locks until the caller's
+// transaction ends, including while a platform policy is written and audited.
+func (s *PostgresStore) CheckAdmin(ctx context.Context, actor Operator) error {
+	_, _, err := lockAdmin(&postgresTx{db: s.db.WithContext(ctx)}, actor)
+	return err
 }
