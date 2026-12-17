@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/dazhongzong/agentflow/internal/auth"
@@ -48,6 +49,9 @@ func (api inferenceAPI) list(c *gin.Context) {
 	ids := api.service.Models(principal.TenantID)
 	data := make([]gin.H, 0, len(ids))
 	for _, id := range ids {
+		if principal.Blocks(id) {
+			continue
+		}
 		data = append(data, gin.H{"id": id, "object": "model", "created": 0, "owned_by": "agentflow"})
 	}
 	c.JSON(http.StatusOK, gin.H{"object": "list", "data": data})
@@ -62,22 +66,36 @@ func (api inferenceAPI) complete(c *gin.Context) {
 		writeInferenceError(c, err)
 		return
 	}
+	if principal.Blocks(call.Model) {
+		writeError(c, 404, "model_not_found", "model not found")
+		return
+	}
 	o := observed(ctx)
 	if o != nil {
-		o.localQwen = call.Model == model.QwenID
+		o.localQwen = model.IsQwen(call.Model)
 		o.mode = "json"
 		if call.Stream {
 			o.mode = "sse"
 		}
 	}
 	estimate, version := quota.MockEstimate, billing.MockPriceVersion
-	if call.Model == model.QwenID {
+	if model.IsQwen(call.Model) {
 		estimate, version = model.QwenInput+model.QwenOutput, billing.QwenVersion
 	}
 	id := authRequestID(ctx)
+	// Keep each Redis admission independent. Only the immutable ledger shares the logical ID.
+	ledgerID := id
+	if keys := c.Request.Header.Values("Idempotency-Key"); len(keys) > 0 {
+		if len(keys) != 1 || !auth.ValidID(keys[0]) || api.budget == nil {
+			writeError(c, 400, "invalid_idempotency_key", "expected one UUID")
+			return
+		}
+		ledgerID = "idem-" + strings.ToLower(keys[0])
+		c.Header("X-Ledger-ID", ledgerID)
+	}
 	accounting := requestAccounting{
 		request: ctx, budget: api.budget, tenant: principal.TenantID,
-		id: id, evidence: billing.Evidence{Kind: billing.NotExecuted},
+		id: ledgerID, evidence: billing.Evidence{Kind: billing.NotExecuted},
 	}
 	if api.limiter != nil {
 		reserve, cancel := context.WithTimeout(ctx, time.Second)
@@ -100,7 +118,7 @@ func (api inferenceAPI) complete(c *gin.Context) {
 	if api.budget != nil {
 		reserve, cancel := context.WithTimeout(ctx, time.Second)
 		started := time.Now()
-		err := api.budget.Reserve(reserve, principal.TenantID, id, call.Model, version)
+		err := api.budget.Reserve(reserve, principal.TenantID, ledgerID, call.Model, version)
 		if o != nil {
 			o.reserve = time.Since(started)
 		}
@@ -112,6 +130,13 @@ func (api inferenceAPI) complete(c *gin.Context) {
 			}
 		}
 		if err != nil {
+			if ledgerID != id && (errors.Is(err, billing.ErrReplay) || errors.Is(err, billing.ErrConflict)) {
+				if o != nil {
+					o.result = "denied"
+				}
+				writeError(c, 409, "duplicate_request", "already reserved; check billing")
+				return
+			}
 			writeInferenceError(c, err)
 			return
 		}

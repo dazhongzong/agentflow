@@ -9,9 +9,13 @@
 - AF-17 合并提交 [cc4583c](https://github.com/dazhongzong/agentflow/commit/cc4583c4ad8a6471bf00e3ba967cbd32c235483a) 的 [main 分支 CI](https://github.com/dazhongzong/agentflow/actions/runs/49123176349) 已通过（make check）。
 - [联合演示](README.md#agent-与人工联合调权)已完成 MCP 提案、独立人工审批与执行、双 Qwen 复测及结果回读。未实测真人回滚。
 
+## Web 联调边界
+
+[PR #25](https://github.com/dazhongzong/agentflow/pull/25) 的 Web 审批联调已完成身份登记、真实双 Qwen 采样和 MCP 评估，证据失效阻止了提案，真人审批和复测回读未完成。WSL2 观测到约每 30 秒墙钟相对单调时钟回拨 1.95～2.33 秒，临时切换 Hyper-V 时钟源仍有回拨，已恢复 tsc。未放宽时间、配额或证据校验。历史终端联调结果不作为本次 Web 验收。
+
 ## 非阻塞遗留风险
 
-- 常规 API 的 Qwen 仅支持显式授权的单进程单槽推理，冷启动计入超时。
+- 常规 API 的 Qwen 每档单槽，显式授权。常驻进程退出会重新加载，恢复期间就绪检查失败。未知请求保留预留，禁止重发。
 - [Mock 治理演练](docs/GOVERNANCE.md#ubuntu-2404-实测) 使用加速窗口与模拟审批，AF-17 联合演示使用同机独立身份。
 - AF-17 首次联调与测试并行时请求超过 2 秒，整窗作废。单独重测通过，根因未确认。
 - AF-16 在 WSL2 复测时一笔账本预留与结算合计 202.42 ms，超过 100 ms 后整窗作废。同配置重测通过，抖动根因未确认。

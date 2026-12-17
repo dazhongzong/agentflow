@@ -39,6 +39,10 @@ func RequireKey(service *auth.Service, scope string) gin.HandlerFunc {
 			writeAuthError(c, err)
 			return
 		}
+		if ids := c.Request.Header.Values("X-Tenant-ID"); len(ids) > 0 && (len(ids) != 1 || ids[0] != principal.TenantID) {
+			writeAuthError(c, auth.ErrForbidden)
+			return
+		}
 		ctx = context.WithValue(c.Request.Context(), keyPrincipalContextKey{}, principal)
 		c.Request = c.Request.WithContext(ctx)
 		c.Next()

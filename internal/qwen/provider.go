@@ -1,5 +1,4 @@
-// Package qwen runs one local CPU inference at a time. A request owns its
-// worker until exit, so cancellation cannot affect a later tenant's request.
+// Package qwen runs local, single-slot workers for cold or resident inference.
 package qwen
 
 import (
@@ -25,6 +24,7 @@ import (
 var worker string
 
 type Provider struct {
+	cuda        bool
 	python, dir string
 	slot        chan struct{}
 }
@@ -33,12 +33,16 @@ func New(python, dir string) (*Provider, error) {
 	if !filepath.IsAbs(python) || !filepath.IsAbs(dir) {
 		return nil, errors.New("absolute Qwen paths required")
 	}
-	for _, path := range []string{python, filepath.Join(dir, "model.safetensors"), filepath.Join(dir, "tokenizer.json"), filepath.Join(dir, "config.json")} {
+	weights := filepath.Join(dir, "model.safetensors")
+	if _, err := os.Stat(weights); os.IsNotExist(err) {
+		weights = filepath.Join(dir, "model.safetensors.index.json")
+	}
+	for _, path := range []string{python, weights, filepath.Join(dir, "tokenizer.json"), filepath.Join(dir, "config.json")} {
 		if st, err := os.Stat(path); err != nil || !st.Mode().IsRegular() {
 			return nil, errors.New("missing Qwen runtime or weights")
 		}
 	}
-	return &Provider{python, dir, make(chan struct{}, 1)}, nil
+	return &Provider{python: python, dir: dir, slot: make(chan struct{}, 1)}, nil
 }
 
 type event struct {
@@ -57,6 +61,10 @@ type stream struct {
 func (p *Provider) command(ctx context.Context) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, p.python, "-I", "-c", worker, p.dir, strconv.Itoa(model.QwenInput), strconv.Itoa(model.QwenOutput))
 	cmd.Env = []string{"HF_HUB_OFFLINE=1", "CUDA_VISIBLE_DEVICES=", "TOKENIZERS_PARALLELISM=false", "PATH=/usr/bin:/bin"}
+	if p.cuda {
+		cmd.Env[1] = "CUDA_VISIBLE_DEVICES=0"
+		cmd.Env = append(cmd.Env, "AF_DEVICE=cuda")
+	}
 	return cmd
 }
 
@@ -92,10 +100,11 @@ func open(lines *bufio.Scanner, release func(bool)) (model.Stream, error) {
 	s := &stream{lines: lines, release: release}
 	e, err := s.read()
 	if err != nil || e.Prompt < 1 || e.Prompt > model.QwenInput {
-		s.Close()
 		if e.Rejected && err == nil {
+			release(true)
 			return nil, errors.Join(model.ErrInputLimit, model.ErrNotExecuted)
 		}
+		s.Close()
 		return nil, model.ErrInvalidStream
 	}
 	s.prompt = e.Prompt
@@ -168,3 +177,4 @@ func complete(ctx context.Context, p model.StreamingProvider, r model.Completion
 		}
 	}
 }
+func (p *Provider) UseCUDA() { p.cuda = true }

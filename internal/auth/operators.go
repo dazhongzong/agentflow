@@ -119,3 +119,21 @@ func auditOperator(tx Tx, tenantID, userID, action string, now time.Time) error 
 		TenantID: tenantID, Source: "local_cli", Action: action, TargetID: userID, CreatedAt: now,
 	})
 }
+
+// Logout only revokes the presented credential. A concurrent login may
+// already have installed a newer credential for this user.
+func (s *Service) Logout(ctx context.Context, actor Operator) error {
+	return s.store.InTx(ctx, func(tx Tx) error {
+		if err := tx.LockUserInTenant(actor.TenantID, actor.UserID); err != nil {
+			return err
+		}
+		_, now, err := lockAdmin(tx, actor)
+		if err != nil {
+			return err
+		}
+		if err := tx.RevokeCredential(actor.credentialID, now); err != nil {
+			return err
+		}
+		return auditOperator(tx, actor.TenantID, actor.UserID, "operator.revoke", now)
+	})
+}

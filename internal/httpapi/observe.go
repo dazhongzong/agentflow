@@ -101,6 +101,7 @@ func accessLog(logger *slog.Logger, m *Metrics) gin.HandlerFunc {
 }
 
 func (m *Metrics) record(o *observation, status int, elapsed time.Duration) {
+	m.trend.add(time.Now(), elapsed, o)
 	record := m.OnChat
 	if o.localQwen {
 		record = m.OnQwen

@@ -87,6 +87,9 @@ func startWith(t *testing.T, inflight int, scenario string) *fixture {
 	cmd := exec.CommandContext(child, os.Getenv("AF_TEST_BINARY"))
 	cmd.Env = append(os.Environ(), "AF_HTTP_ADDR=127.0.0.1:0", "AF_METRICS_TOKEN="+f.token, "AF_MOCK_TENANTS="+admin.TenantID,
 		"AF_MOCK_ROUTING=weighted", "AF_MOCK_ENDPOINT_CAPACITY=8", "AF_QUOTA_RPM=1000000", "AF_QUOTA_TPM=10000000", fmt.Sprintf("AF_QUOTA_INFLIGHT=%d", inflight))
+	if os.Getenv("AF_WEB") == "1" {
+		cmd.Env = append(cmd.Env, "AF_PLATFORM_ADMIN_ID="+admin.UserID)
+	}
 	if os.Getenv("AF_TEST_QWEN") == "1" {
 		cmd.Env = append(cmd.Env, "AF_QWEN_TENANTS="+admin.TenantID)
 		f.client.Timeout = 35 * time.Second
@@ -310,4 +313,128 @@ func TestGateway(t *testing.T) {
 			t.Errorf("missing outcome %s", code)
 		}
 	}
+}
+
+func TestWeb(t *testing.T) {
+	t.Setenv("AF_WEB", "1")
+	f := start(t, 4)
+	account := fmt.Sprintf(`{"name":"%s","password":"%s"}`, rand.Text(), rand.Text())
+	var user auth.IssuedOperator
+	check(t, json.Unmarshal(f.expect(t, "POST", "/api/v1/register", "", account, 200), &user))
+	old := user.Credential
+	f.expect(t, "POST", "/api/v1/register", "", account, 409)
+	f.expect(t, "POST", "/api/v1/login", "", strings.Replace(account, `"password":"`, `"password":"x`, 1), 401)
+	check(t, json.Unmarshal(f.expect(t, "POST", "/api/v1/login", "", account, 200), &user))
+	query := "?tenant_id=" + user.TenantID
+	bill := "/api/v1/billing" + query
+	f.expect(t, "GET", bill, old, "", 401)
+	f.expect(t, "GET", bill, f.admin.Credential, "", 404)
+	var key auth.IssuedKey
+	check(t, json.Unmarshal(f.expect(t, "POST", "/api/v1/keys"+query, user.Credential, `{"scopes":["chat:completions"]}`, 201), &key))
+	f.expect(t, "GET", "/v1/models", key.Secret, "", 403)
+	// A tenant hint must not be ambiguous, on either inference route.
+	send := func(path, secret string, tenants, ids []string, want int) {
+		t.Helper()
+		method, body := "POST", ordinary
+		if path != chat {
+			method, body = "GET", ""
+		}
+		req, err := http.NewRequest(method, f.url+path, strings.NewReader(body))
+		check(t, err)
+		req.Header.Set("Authorization", "Bearer "+secret)
+		for _, v := range tenants {
+			req.Header.Add("X-Tenant-ID", v)
+		}
+		for _, v := range ids {
+			req.Header.Add("Idempotency-Key", v)
+		}
+		res, err := f.client.Do(req)
+		check(t, err)
+		defer res.Body.Close()
+		_, err = io.Copy(io.Discard, res.Body)
+		check(t, err)
+		if res.StatusCode != want {
+			t.Fatalf("got %d want %d", res.StatusCode, want)
+		}
+	}
+	send("/v1/models", f.key.Secret, []string{user.TenantID}, nil, 403)
+	send(chat, key.Secret, []string{user.TenantID, f.admin.TenantID}, nil, 403)
+	send(chat, key.Secret, nil, []string{user.UserID, user.UserID}, 400)
+	send(chat, key.Secret, nil, []string{"not-a-uuid"}, 400)
+	results := make(chan int, 4)
+	for _, body := range []string{ordinary, ordinary, streaming, streaming} {
+		req, err := http.NewRequest("POST", f.url+chat, strings.NewReader(body))
+		check(t, err)
+		req.Header.Set("Authorization", "Bearer "+key.Secret)
+		req.Header.Set("Idempotency-Key", user.UserID)
+		go func() {
+			res, err := f.client.Do(req)
+			if err != nil {
+				results <- 0
+				return
+			}
+			_, _ = io.Copy(io.Discard, res.Body)
+			res.Body.Close()
+			results <- res.StatusCode
+		}()
+	}
+	counts := map[int]int{}
+	for range 4 {
+		counts[<-results]++
+	}
+	if counts[200] != 1 || counts[409] != 3 {
+		t.Fatal(counts)
+	}
+	send(chat, key.Secret, nil, []string{strings.ToUpper(user.UserID)}, 409)
+	f.open(t)
+	send(chat, f.key.Secret, []string{f.admin.TenantID}, []string{user.UserID}, 200)
+	var got struct {
+		Account billing.Account
+		Rows    []struct {
+			State  string
+			Charge int64
+		}
+	}
+	check(t, json.Unmarshal(f.expect(t, "GET", bill, user.Credential, "", 200), &got))
+	if len(got.Rows) != 1 || got.Rows[0].State != "settled" || got.Account.Held != 0 || got.Account.Spent <= 0 || got.Account.Spent != got.Rows[0].Charge {
+		t.Fatal("duplicate or incomplete accounting")
+	}
+	platform := "/api/v1/platform/"
+	rootQuery := "?tenant_id=" + f.admin.TenantID
+	f.expect(t, "GET", platform+"overview"+query, user.Credential, "", 403)
+	f.expect(t, "GET", platform+"traffic"+query, user.Credential, "", 403)
+	f.expect(t, "GET", platform+"traffic"+rootQuery, f.admin.Credential, "", 200)
+	denied := 403
+	set := func(resource string, block bool, status int) {
+		t.Helper()
+		body := fmt.Sprintf(`{"tenant":"%s","resource":"%s","blocked":%t}`, user.TenantID, resource, block)
+		f.expect(t, "POST", platform+"policy"+query, user.Credential, body, denied)
+		f.expect(t, "POST", platform+"policy"+rootQuery, f.admin.Credential, body, status)
+	}
+	set("qwen3-4b", false, 400)
+	set("mock", true, 204)
+	f.expect(t, "POST", chat, key.Secret, ordinary, 404)
+	set("mock", false, 204)
+	f.expect(t, "POST", chat, key.Secret, ordinary, 200)
+	set("inference", true, 204)
+	f.expect(t, "POST", chat, key.Secret, ordinary, 401)
+	f.expect(t, "GET", bill, user.Credential, "", 200)
+	set("inference", false, 204)
+	set("login", true, 204)
+	f.expect(t, "GET", bill, user.Credential, "", 401)
+	f.expect(t, "POST", chat, key.Secret, ordinary, 401)
+	f.expect(t, "POST", "/api/v1/login", "", account, 401)
+	denied = 401 // The disabled account no longer has an authenticated session.
+	set("login", false, 204)
+	f.expect(t, "GET", bill, user.Credential, "", 401)
+	var overview struct {
+		Audit []struct{ Actor, Resource, TenantID string }
+	}
+	check(t, json.Unmarshal(f.expect(t, "GET", platform+"overview"+rootQuery, f.admin.Credential, "", 200), &overview))
+	if len(overview.Audit) < 6 || overview.Audit[0].Actor != f.admin.UserID || overview.Audit[0].TenantID != user.TenantID {
+		t.Fatal("policy audit missing")
+	}
+	check(t, json.Unmarshal(f.expect(t, "POST", "/api/v1/login", "", account, 200), &user))
+	f.expect(t, "POST", "/api/v1/logout"+query, user.Credential, "{}", 204)
+	f.expect(t, "GET", bill, user.Credential, "", 401)
 }
