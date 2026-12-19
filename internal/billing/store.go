@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math"
 	"regexp"
+	"sync"
 
 	"github.com/dazhongzong/agentflow/internal/model"
 	"gorm.io/gorm"
@@ -60,9 +61,13 @@ func (e Evidence) valid(reconcile bool) bool {
 }
 
 // Store shares the platform GORM pool. Its transactions contain only SQL.
-type Store struct{ db *gorm.DB }
+type Store struct {
+	db        *gorm.DB
+	mu        sync.Mutex
+	finishing map[string]*finishQueue
+}
 
-func New(db *gorm.DB) *Store { return &Store{db: db} }
+func New(db *gorm.DB) *Store { return &Store{db: db, finishing: make(map[string]*finishQueue)} }
 
 type Account struct {
 	Initial   int64
@@ -161,19 +166,8 @@ func (s *Store) Reserve(ctx context.Context, tenant, id, name, version string) e
 			}
 			return err
 		}
-		var old reservation
-		err := loadReservation(tx, tenant, id, &old)
-		switch {
-		case err == nil:
-			if old.Model != name || old.PriceVersion != version || old.Amount != hold {
-				return ErrConflict
-			}
-			return ErrReplay
-		case !errors.Is(err, ErrNotFound):
-			return err
-		}
 		if account.Available < hold {
-			return ErrBudget
+			return existingRequest(tx, tenant, id, name, version, hold, ErrBudget)
 		}
 		if model.IsQwen(name) {
 			// Existing tenants acquire this immutable price on first use.
@@ -185,20 +179,47 @@ func (s *Store) Reserve(ctx context.Context, tenant, id, name, version string) e
 				return ErrConflict
 			}
 		}
-		if err := tx.Exec("INSERT INTO requests (tenant_id, request_id, model, price_version) VALUES (?, ?, ?, ?)",
-			tenant, id, name, version).Error; err != nil {
-			return err
+		// Only a newly inserted request can move funds. Classify a conflict
+		// in a fresh statement after waiting for the previous writer.
+		result := tx.Exec(`WITH req AS (
+			INSERT INTO requests (tenant_id, request_id, model, price_version)
+			VALUES (?, ?, ?, ?) ON CONFLICT (tenant_id, request_id) DO NOTHING
+			RETURNING tenant_id, request_id
+		), held_request AS (
+			INSERT INTO reservations (tenant_id, request_id, amount, state)
+			SELECT tenant_id, request_id, ?, ? FROM req
+			RETURNING tenant_id, request_id, amount
+		), balance AS (
+			UPDATE accounts a SET available = a.available - r.amount, held = a.held + r.amount
+			FROM held_request r WHERE a.tenant_id = r.tenant_id
+			RETURNING a.tenant_id, r.request_id, r.amount
+		)
+		INSERT INTO ledger_entries (tenant_id, request_id, kind, available_delta, held_delta, spent_delta)
+		SELECT tenant_id, request_id, 'reserve', -amount, amount, 0 FROM balance`,
+			tenant, id, name, version, hold, Reserved)
+		if result.Error == nil && result.RowsAffected == 0 {
+			return existingRequest(tx, tenant, id, name, version, hold, ErrUnavailable)
 		}
-		if err := tx.Exec("INSERT INTO reservations (tenant_id, request_id, amount, state) VALUES (?, ?, ?, ?)",
-			tenant, id, hold, Reserved).Error; err != nil {
-			return err
+		if result.Error != nil || result.RowsAffected != 1 {
+			return ErrUnavailable
 		}
-		if err := tx.Exec("UPDATE accounts SET available = available - ?, held = held + ? WHERE tenant_id = ?",
-			hold, hold, tenant).Error; err != nil {
-			return err
-		}
-		return appendLedger(tx, tenant, id, "reserve", -hold, hold, 0)
+		return nil
 	})
+}
+
+func existingRequest(tx *gorm.DB, tenant, id, name, version string, hold int64, missing error) error {
+	var old reservation
+	err := loadReservation(tx, tenant, id, &old)
+	if errors.Is(err, ErrNotFound) {
+		return missing
+	}
+	if err != nil {
+		return err
+	}
+	if old.Model != name || old.PriceVersion != version || old.Amount != hold {
+		return ErrConflict
+	}
+	return ErrReplay
 }
 
 func appendLedger(tx *gorm.DB, tenant string, id any, kind string, available, held, spent int64) error {

@@ -137,6 +137,10 @@ if [[ "$mode" == integration ]]; then
     "${compose[@]}" stop redis
 
     "$3" up
+    test "$( "$3" version)" = "migration version 7"
+    test "$(psql -d agentflow -c "SELECT to_regclass('requests_recent') IS NOT NULL")" = t
+    "$3" down
+    test "$(psql -d agentflow -c "SELECT to_regclass('requests_recent') IS NULL")" = t
     test "$( "$3" version)" = "migration version 6"
     "$3" down
     test "$( "$3" version)" = "migration version 5"

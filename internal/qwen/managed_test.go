@@ -56,6 +56,9 @@ done
 	if err != nil {
 		t.Fatal(err)
 	}
+	if state, busy := m.Status(); state != "ready" || busy != 1 {
+		t.Fatal(state, busy)
+	}
 	if _, err = m.OpenStream(ctx, model.CompletionRequest{}); !errors.Is(err, routing.ErrUnavailable) {
 		t.Fatal("concurrent admission")
 	}
@@ -71,6 +74,9 @@ done
 	r, err := m.Complete(ctx, model.CompletionRequest{})
 	if err != nil || r.Content != "hello" || r.Usage.TotalTokens != 4 {
 		t.Fatal(r, err)
+	}
+	if state, busy := m.Status(); state != "ready" || busy != 0 {
+		t.Fatal(state, busy)
 	}
 	calls, err := os.ReadFile(filepath.Join(dir, "calls"))
 	if err != nil || string(calls) != "hit\nhit\n" {

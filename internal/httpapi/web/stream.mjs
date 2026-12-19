@@ -27,9 +27,14 @@ export async function readChat(body,model,onText) {
         if (frame.model !== model || !Array.isArray(frame.choices) || frame.choices.length>1)
           throw Error("响应模型或选项异常");
         const choice = frame.choices[0];
-        if (choice) {
+        if (frame.choices.length === 0) {
+          if (!frame.usage) throw Error("响应模型或选项异常");
+        } else {
+          if (!choice?.delta || typeof choice.delta !== "object" || Array.isArray(choice.delta) ||
+              (choice.finish_reason != null && typeof choice.finish_reason !== "string"))
+            throw Error("响应模型或选项异常");
           if (finish || choice.index !== 0) throw Error("流事件顺序异常");
-          const part = choice.delta?.content;
+          const part = choice.delta.content;
           if (part !== undefined) {
             if (typeof part !== "string") throw Error("内容格式异常");
             text += part;

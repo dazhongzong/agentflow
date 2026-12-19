@@ -20,6 +20,8 @@ import (
 // request identifier is ever used as a label.
 type Metrics struct {
 	trend                     trafficTrend
+	pool                      *routing.Pool
+	workers                   map[string]func() (string, int)
 	OnChat, OnQwen            func(routing.Trace, string, string, time.Duration, time.Duration, time.Duration, time.Duration, time.Duration, bool)
 	registry                  *prometheus.Registry
 	attempts                  *prometheus.CounterVec

@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"embed"
 	"errors"
 	"net/http"
@@ -37,15 +38,22 @@ func RegisterWeb(r *gin.Engine, db *gorm.DB, models *model.Registry, service *au
 	for _, id := range ids {
 		models.GrantMock(id)
 	}
-	for path, file := range map[string]string{"/": "index.html", "/app.js": "app.js", "/stream.mjs": "stream.mjs", "/style.css": "style.css"} {
-		data, err := assets.ReadFile("web/" + file)
+	for _, path := range []string{"/", "/admin", "/governance", "/app.js", "/workspace.mjs", "/format.mjs", "/backoffice.mjs", "/stream.mjs", "/style.css"} {
+		file, mime := path, "text/javascript; charset=utf-8"
+		switch path {
+		case "/", "/admin", "/governance":
+			file, mime = "/index.html", "text/html; charset=utf-8"
+		case "/style.css":
+			mime = "text/css; charset=utf-8"
+		}
+		data, err := assets.ReadFile("web" + file)
 		if err != nil {
 			return err
 		}
 		r.GET(path, func(c *gin.Context) {
 			c.Header("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
 			c.Header("Cache-Control", "no-store")
-			c.Data(200, map[string]string{"/": "text/html; charset=utf-8", "/app.js": "text/javascript; charset=utf-8", "/stream.mjs": "text/javascript; charset=utf-8", "/style.css": "text/css"}[path], data)
+			c.Data(200, mime, data)
 		})
 	}
 	limit := rate.NewLimiter(3, 8)
@@ -152,29 +160,37 @@ func RegisterWeb(r *gin.Engine, db *gorm.DB, models *model.Registry, service *au
 	admin.GET("/billing", func(c *gin.Context) {
 		ctx := c.Request.Context()
 		tenant := operator(ctx).TenantID
+		state := c.Query("state")
+		switch state {
+		case "", billing.Reserved, billing.Pending, billing.Settled, billing.Released:
+		default:
+			writeAuthError(c, auth.ErrInvalid)
+			return
+		}
 		var account billing.Account
 		var policy struct {
 			Paused  bool
 			Blocked string
 		}
 		var rows []struct {
-			RequestID, Model, State           string
+			RequestID, Model, State, Reason   string
 			CreatedAt                         time.Time
 			Amount                            int64
 			Charge, InputTokens, OutputTokens *int64
 		}
+		// One read-only snapshot keeps totals and rows consistent without blocking account writes.
 		err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-			if err := tx.Raw("SELECT initial,available,held,spent FROM accounts WHERE tenant_id=? FOR SHARE", tenant).Take(&account).Error; err != nil {
+			if err := tx.Raw("SELECT initial,available,held,spent FROM accounts WHERE tenant_id=?", tenant).Take(&account).Error; err != nil {
 				return err
 			}
 			if err := tx.Raw("SELECT paused,array_to_string(blocked,',') AS blocked FROM web_accounts WHERE tenant_id=?", tenant).Scan(&policy).Error; err != nil {
 				return err
 			}
-			return tx.Raw(`SELECT request_id,model,r.created_at,state,amount,charge,input_tokens,output_tokens
+			return tx.Raw(`SELECT request_id,model,r.created_at,state,reason,amount,charge,input_tokens,output_tokens
  FROM requests r JOIN reservations USING(tenant_id,request_id)
  LEFT JOIN LATERAL (SELECT input_tokens,output_tokens FROM usage_records u WHERE u.tenant_id=r.tenant_id AND u.request_id=r.request_id ORDER BY source DESC LIMIT 1) usage ON true
- WHERE tenant_id=? ORDER BY r.created_at DESC LIMIT 50`, tenant).Scan(&rows).Error
-		})
+ WHERE tenant_id=? AND (? = '' OR state = ?) ORDER BY r.created_at DESC, r.request_id DESC LIMIT 50`, tenant, state, state).Scan(&rows).Error
+		}, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 		if err != nil {
 			writeAuthError(c, auth.ErrUnavailable)
 			return

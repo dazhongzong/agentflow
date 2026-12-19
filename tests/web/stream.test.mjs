@@ -35,3 +35,14 @@ test("incomplete, malformed, out-of-order or failed streams never complete",asyn
     await assert.rejects(parse(first+tail));
   }
 });
+
+test("malformed choices cannot be hidden by a valid ending", async () => {
+  for (const invalid of [
+    {choices:[null]},
+    {choices:[]},
+    {choices:[{index:0,delta:null}]},
+    {choices:[{index:0,delta:{},finish_reason:false}]}
+  ]) {
+    await assert.rejects(parse(first+event(invalid)+finish+totals+done), /响应模型或选项异常/);
+  }
+});

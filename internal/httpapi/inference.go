@@ -72,6 +72,7 @@ func (api inferenceAPI) complete(c *gin.Context) {
 	}
 	o := observed(ctx)
 	if o != nil {
+		o.model = call.Model
 		o.localQwen = model.IsQwen(call.Model)
 		o.mode = "json"
 		if call.Stream {

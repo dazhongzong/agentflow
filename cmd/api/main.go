@@ -140,6 +140,11 @@ func run(logger *slog.Logger) (err error) {
 	var ready atomic.Bool
 	metrics := httpapi.NewMetrics(database.SQL)
 	metrics.TrackPool(endpoints)
+	for id, binding := range bindings {
+		if worker, ok := binding.Provider.(interface{ Status() (string, int) }); ok {
+			metrics.TrackWorker(id, worker.Status)
+		}
+	}
 	access, flush := metrics.AccessLogger(os.Stdout)
 	defer flush()
 	probes = append(probes,
