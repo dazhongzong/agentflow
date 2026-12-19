@@ -10,7 +10,7 @@
 
 ## Web 工作台
 
-Linux 或 WSL 内使用 Go 1.27.4、Docker Engine、Compose v2、Make、tar 和 curl。API 采用 host 网络，仅监听回环地址。以下命令使用独立 Compose 项目和持久卷。首次生成密码后妥善保存，复用卷时沿用同一组密码。
+Linux 或 WSL 内使用 Go 1.27.4、Docker Engine、Compose v2、Node.js 22.13+、npm、Make、tar 和 curl。API 采用 host 网络，仅监听回环地址。以下命令使用独立 Compose 项目和持久卷。首次生成密码后妥善保存，复用卷时沿用同一组密码。
 
 ```bash
 export AF_POSTGRES_PASSWORD="$(openssl rand -hex 24)"
@@ -18,10 +18,12 @@ export AF_REDIS_PASSWORD="$(openssl rand -hex 24)"
 make web
 ```
 
-打开 [本地工作台](http://127.0.0.1:8080)，注册后，点「创建 1 小时密钥」即可向 Mock 发送消息，在「用量与账单」核对结算。临时密钥只授予推理权限，退出后仍有效至到期或撤销。需要长期使用时，进入「API 密钥」签发并保存一次性明文。可用 `AF_WEB_PORT`、`AF_POSTGRES_PORT`、`AF_REDIS_PORT` 更换端口。运行 `make web-stop` 停止，保留数据。容器只打包静态编译的 Go 程序和迁移，页面内嵌，无需 Node。
+打开 [本地工作台](http://127.0.0.1:8080)，注册后，点「连接密钥 → 创建 1 小时密钥」即可向 Mock 发送消息，在「用量与账单」核对结算。临时密钥只授予推理权限，退出后仍有效至到期或撤销。需要长期使用时，进入「API 密钥」签发并保存一次性明文。可用 `AF_WEB_PORT`、`AF_POSTGRES_PORT`、`AF_REDIS_PORT` 更换端口。运行 `make web-stop` 停止，保留数据。容器只打包静态编译的 Go 程序和迁移，页面内嵌，运行时无需 Node。
+
+[React + TypeScript 前端](frontend/src/main.tsx) 使用 Vite 构建。`make web`、`make build` 和 `make check` 会根据锁文件安装前端依赖并构建页面。直接用 `go build` 开启 Web 前，先执行 `make frontend`。开发时可在已启动本机 Web 服务后运行 `cd frontend && npm run dev`，开发服务器默认转发到 127.0.0.1:8080。登录页位于 `/`，注册页位于 `/register`，管理后台位于 `/admin`，独立治理入口位于 `/governance`。
 
 - 自行启动 API 时用 `AF_WEB=1` 显式开启本地注册。每个新用户名独占一个租户，默认管理员、100,000 模拟额度、仅 Mock。旧 CLI 人员不会被同名注册接管。密码使用 bcrypt，10 至 72 字节。登录签发 1 小时人员凭证并吊销上次登录，退出只撤销当前凭证。页面刷新后需重新登录并粘贴或创建业务 Key。业务 Key 独立管理，支持读模型、推理两项权限和轮换、撤销。
-- 工作台使用 SSE 逐段显示内容。点击「停止生成」中止浏览器接收并向网关传播取消；上游可能已执行。断流或收到错误时保留可见文本，只有完整结束和有效用量才纳入下一轮上下文。按页面账本 ID 在预算页核实结果，停止不保证退款。
+- 工作台使用 SSE 逐段显示内容。点击「停止」中止浏览器接收并向网关传播取消；上游可能已执行。断流或收到错误时保留可见文本，只有完整结束和有效用量才纳入下一轮上下文。按页面账本 ID 在预算页核实结果，停止不保证退款。
 - 对话提交时锁定发送按钮。外部客户端为每次逻辑调用生成一个 UUID 放在 `Idempotency-Key`，同一调用始终复用。同租户一旦预留成功即占用此键，普通和流式共享。重试仍经过限流，进入账本后重复返回 409（含改参），不缓存回答。按 `X-Ledger-ID` 查账，执行未知时保留预留，禁止自动重发。省略请求头沿用原有行为。
 
 ### 个人工作台、管理后台与独立治理授权
@@ -56,7 +58,7 @@ make web-local
 
 该命令停止容器 API，前台启动宿主机 API，继续使用 Docker 数据服务。等就绪后登录工作台，选择模型。Ctrl+C 后用 `make web` 恢复容器版。真实模型每档单槽、输入含模板最多 256 tokens、输出最多 32 tokens，超长时请新建对话。首次加载失败会阻止启动。常驻进程退出后就绪检查失败，后台等待 1 秒后重新加载，连续加载失败时退避至最多 30 秒，CUDA 预热成功后接收新请求。恢复过程不重放旧请求。所有档位使用相同模拟费率（输入 2、输出 8）。
 
-**本轮 Web 实测范围（WSL2、RTX 5070）**。Chromium 中实际运行过 Mock、0.6B、1.7B 与 4B 的 SSE。0.6B 和 1.7B 同一网关同时常驻，按顺序请求，加载后剩余约 6.2 GiB 显存。中途停止 1.7B 后原请求为 pending，保留 768 模拟微单位，重复提交返回 409。就绪探测暂时返回 503，约 17 秒后替换进程预热完成，新请求正常结算。释放两档后单独启动 4B，剩余约 3.2 GiB 显存。没有测试三档同时常驻、双模型并发吞吐或长期故障恢复。下表是独立进程基准，与浏览器端到端耗时分开。可选用 Node 22 运行 `node --test tests/web/stream.test.mjs` 检查分片中文、截断、错误帧、事件顺序与用量。
+**原版 Web 实测范围（WSL2、RTX 5070）**。Chromium 中实际运行过 Mock、0.6B、1.7B 与 4B 的 SSE。0.6B 和 1.7B 同一网关同时常驻，按顺序请求，加载后剩余约 6.2 GiB 显存。中途停止 1.7B 后原请求为 pending，保留 768 模拟微单位，重复提交返回 409。就绪探测暂时返回 503，约 17 秒后替换进程预热完成，新请求正常结算。释放两档后单独启动 4B，剩余约 3.2 GiB 显存。没有测试三档同时常驻、双模型并发吞吐或长期故障恢复。下表是独立进程基准，与浏览器端到端耗时分开。运行 `make frontend-test` 检查分片中文、截断、错误帧、事件顺序与用量。
 
 | 模型 ID | 目录 / 授权变量 | 加载秒 | 首内容 ms | 总耗时秒 | 输出 tokens/s |
 |---|---|---:|---:|---:|---:|
@@ -68,7 +70,7 @@ WSL2、RTX 5070，依次加载本地 Qwen3 原版 safetensors（支持分片）�
 
 ## 快速体验
 
-在 Linux 或 WSL 的 Bash 中准备 Go 1.27.4、GNU Make、C 编译器（Race Detector）、可用的 Docker 和 Compose v2。首次运行需拉取依赖及镜像。
+在 Linux 或 WSL 的 Bash 中准备 Go 1.27.4、Node.js 22.13+、npm、GNU Make、C 编译器（Race Detector）、可用的 Docker 和 Compose v2。首次运行需拉取依赖及镜像。
 
 ```bash
 git clone https://github.com/dazhongzong/agentflow.git
@@ -132,7 +134,7 @@ Agent 不在推理请求路径上。提案不会直接改变路由，回滚也�
 
 ## 本地启动
 
-使用 Go 1.27.4、GNU Make 和 Docker Compose。API 需要 PostgreSQL 与 Redis，镜像与连接配置见 [Compose](deploy/compose/compose.yml) 和 [部署约束](docs/ARCHITECTURE.md#部署约束)。配置见 [.env.example](.env.example)。默认监听 `127.0.0.1:8080`，端口设为 0 时从日志读取实际地址。
+使用 Go 1.27.4、Node.js 22.13+、npm、GNU Make 和 Docker Compose。API 需要 PostgreSQL 与 Redis，镜像与连接配置见 [Compose](deploy/compose/compose.yml) 和 [部署约束](docs/ARCHITECTURE.md#部署约束)。配置见 [.env.example](.env.example)。默认监听 `127.0.0.1:8080`，端口设为 0 时从日志读取实际地址。
 
 ```bash
 # 输入本地密码。PostgreSQL 示例 URL 需要 URL 安全的密码。

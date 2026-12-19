@@ -318,7 +318,9 @@ func TestGateway(t *testing.T) {
 func TestWeb(t *testing.T) {
 	t.Setenv("AF_WEB", "1")
 	f := start(t, 4)
-	for _, path := range []string{"/", "/admin", "/governance", "/app.js", "/workspace.mjs", "/backoffice.mjs", "/format.mjs", "/stream.mjs", "/style.css"} {
+	paths := []string{"/", "/register", "/models", "/keys", "/billing", "/settings", "/admin", "/admin/members", "/admin/permissions", "/admin/budgets", "/admin/audit", "/governance"}
+	for i := 0; i < len(paths); i++ {
+		path := paths[i]
 		res, err := f.request("GET", path, "", "")
 		check(t, err)
 		content, err := io.ReadAll(res.Body)
@@ -328,8 +330,26 @@ func TestWeb(t *testing.T) {
 			!strings.Contains(res.Header.Get("Content-Security-Policy"), "default-src 'self'") {
 			t.Fatalf("missing or unprotected console asset %s", path)
 		}
-		if strings.HasSuffix(path, "js") && !strings.HasPrefix(res.Header.Get("Content-Type"), "text/javascript") {
-			t.Fatalf("incorrect module type %s", path)
+		if path == "/" {
+			var js, css bool
+			for _, match := range regexp.MustCompile(`(?:src|href)="(/assets/[a-zA-Z0-9_.-]+)"`).FindAllSubmatch(content, -1) {
+				resource := string(match[1])
+				paths = append(paths, resource)
+				js = js || strings.HasSuffix(resource, ".js")
+				css = css || strings.HasSuffix(resource, ".css")
+			}
+			if !js || !css {
+				t.Fatal("missing bundled console entry points")
+			}
+		}
+		mime := "text/html"
+		if strings.HasSuffix(path, ".js") {
+			mime = "text/javascript"
+		} else if strings.HasSuffix(path, ".css") {
+			mime = "text/css"
+		}
+		if !strings.HasPrefix(res.Header.Get("Content-Type"), mime) {
+			t.Fatalf("incorrect content type %s", path)
 		}
 	}
 	account := fmt.Sprintf(`{"name":"%s","password":"%s"}`, rand.Text(), rand.Text())

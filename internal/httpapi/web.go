@@ -21,7 +21,7 @@ import (
 	"gorm.io/gorm"
 )
 
-//go:embed web/*
+//go:embed web
 var assets embed.FS
 
 func RegisterWeb(r *gin.Engine, db *gorm.DB, models *model.Registry, service *auth.Service, metrics *Metrics) error {
@@ -38,23 +38,40 @@ func RegisterWeb(r *gin.Engine, db *gorm.DB, models *model.Registry, service *au
 	for _, id := range ids {
 		models.GrantMock(id)
 	}
-	for _, path := range []string{"/", "/admin", "/governance", "/app.js", "/workspace.mjs", "/format.mjs", "/backoffice.mjs", "/stream.mjs", "/style.css"} {
-		file, mime := path, "text/javascript; charset=utf-8"
-		switch path {
-		case "/", "/admin", "/governance":
-			file, mime = "/index.html", "text/html; charset=utf-8"
-		case "/style.css":
-			mime = "text/css; charset=utf-8"
-		}
-		data, err := assets.ReadFile("web" + file)
-		if err != nil {
-			return err
-		}
+	index, err := assets.ReadFile("web/dist/index.html")
+	if err != nil {
+		return errors.New("missing web assets: run make frontend before building the API")
+	}
+	serve := func(path, mime string, data []byte) {
 		r.GET(path, func(c *gin.Context) {
 			c.Header("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
 			c.Header("Cache-Control", "no-store")
-			c.Data(200, mime, data)
+			c.Data(200, mime+"; charset=utf-8", data)
 		})
+	}
+	for _, path := range []string{"/", "/register", "/models", "/keys", "/billing", "/settings", "/admin", "/admin/members", "/admin/permissions", "/admin/budgets", "/admin/audit", "/governance"} {
+		serve(path, "text/html", index)
+	}
+	files, err := assets.ReadDir("web/dist/assets")
+	if err != nil {
+		return err
+	}
+	for _, file := range files {
+		path := "/assets/" + file.Name()
+		var mime string
+		switch {
+		case strings.HasSuffix(path, ".js"):
+			mime = "text/javascript"
+		case strings.HasSuffix(path, ".css"):
+			mime = "text/css"
+		default:
+			continue
+		}
+		data, err := assets.ReadFile("web/dist" + path)
+		if err != nil {
+			return err
+		}
+		serve(path, mime, data)
 	}
 	limit := rate.NewLimiter(3, 8)
 	slots := make(chan struct{}, 2)
