@@ -318,6 +318,40 @@ func TestGateway(t *testing.T) {
 func TestWeb(t *testing.T) {
 	t.Setenv("AF_WEB", "1")
 	f := start(t, 4)
+	paths := []string{"/", "/register", "/models", "/keys", "/billing", "/settings", "/admin", "/admin/members", "/admin/permissions", "/admin/budgets", "/admin/audit", "/governance"}
+	for i := 0; i < len(paths); i++ {
+		path := paths[i]
+		res, err := f.request("GET", path, "", "")
+		check(t, err)
+		content, err := io.ReadAll(res.Body)
+		res.Body.Close()
+		check(t, err)
+		if res.StatusCode != 200 || len(content) == 0 || res.Header.Get("Cache-Control") != "no-store" ||
+			!strings.Contains(res.Header.Get("Content-Security-Policy"), "default-src 'self'") {
+			t.Fatalf("missing or unprotected console asset %s", path)
+		}
+		if path == "/" {
+			var js, css bool
+			for _, match := range regexp.MustCompile(`(?:src|href)="(/assets/[a-zA-Z0-9_.-]+)"`).FindAllSubmatch(content, -1) {
+				resource := string(match[1])
+				paths = append(paths, resource)
+				js = js || strings.HasSuffix(resource, ".js")
+				css = css || strings.HasSuffix(resource, ".css")
+			}
+			if !js || !css {
+				t.Fatal("missing bundled console entry points")
+			}
+		}
+		mime := "text/html"
+		if strings.HasSuffix(path, ".js") {
+			mime = "text/javascript"
+		} else if strings.HasSuffix(path, ".css") {
+			mime = "text/css"
+		}
+		if !strings.HasPrefix(res.Header.Get("Content-Type"), mime) {
+			t.Fatalf("incorrect content type %s", path)
+		}
+	}
 	account := fmt.Sprintf(`{"name":"%s","password":"%s"}`, rand.Text(), rand.Text())
 	var user auth.IssuedOperator
 	check(t, json.Unmarshal(f.expect(t, "POST", "/api/v1/register", "", account, 200), &user))
@@ -330,7 +364,10 @@ func TestWeb(t *testing.T) {
 	f.expect(t, "GET", bill, old, "", 401)
 	f.expect(t, "GET", bill, f.admin.Credential, "", 404)
 	var key auth.IssuedKey
-	check(t, json.Unmarshal(f.expect(t, "POST", "/api/v1/keys"+query, user.Credential, `{"scopes":["chat:completions"]}`, 201), &key))
+	check(t, json.Unmarshal(f.expect(t, "POST", "/api/v1/keys"+query, user.Credential, `{"scopes":["chat:completions"],"ttl_seconds":3600}`, 201), &key))
+	if key.Metadata.ExpiresAt.Sub(key.Metadata.CreatedAt) != time.Hour || len(key.Metadata.Scopes) != 1 || key.Metadata.Scopes[0] != "chat:completions" {
+		t.Fatal("unexpected workspace key lifetime or scope")
+	}
 	f.expect(t, "GET", "/v1/models", key.Secret, "", 403)
 	// A tenant hint must not be ambiguous, on either inference route.
 	send := func(path, secret string, tenants, ids []string, want int) {
@@ -399,11 +436,47 @@ func TestWeb(t *testing.T) {
 	if len(got.Rows) != 1 || got.Rows[0].State != "settled" || got.Account.Held != 0 || got.Account.Spent <= 0 || got.Account.Spent != got.Rows[0].Charge {
 		t.Fatal("duplicate or incomplete accounting")
 	}
+	// A concurrent account writer must not block the dashboard's committed snapshot.
+	func() {
+		tx, err := f.db.SQL.BeginTx(t.Context(), nil)
+		check(t, err)
+		defer tx.Rollback()
+		_, err = tx.ExecContext(t.Context(), "SELECT tenant_id FROM accounts WHERE tenant_id=$1 FOR UPDATE", user.TenantID)
+		check(t, err)
+		f.expect(t, "GET", bill, user.Credential, "", 200)
+	}()
+	f.expect(t, "GET", bill+"&state=bad", user.Credential, "", 400)
+	f.expect(t, "GET", bill+"&state=pending", f.admin.Credential, "", 404)
+	store := billing.New(f.db.GORM)
+	check(t, store.Reserve(t.Context(), user.TenantID, "review", billing.MockModel, billing.MockPriceVersion))
+	check(t, store.Finish(t.Context(), user.TenantID, "review", billing.Evidence{Kind: billing.Unknown}))
+	for _, state := range []string{"pending", "settled", "released"} {
+		check(t, json.Unmarshal(f.expect(t, "GET", bill+"&state="+state, user.Credential, "", 200), &got))
+		if got.Account.Held != billing.MockHold || (state == "released" && len(got.Rows) != 0) ||
+			(state != "released" && (len(got.Rows) != 1 || got.Rows[0].State != state)) {
+			t.Fatal("billing state filter or held amount mismatch", state)
+		}
+	}
 	platform := "/api/v1/platform/"
 	rootQuery := "?tenant_id=" + f.admin.TenantID
 	f.expect(t, "GET", platform+"overview"+query, user.Credential, "", 403)
 	f.expect(t, "GET", platform+"traffic"+query, user.Credential, "", 403)
 	f.expect(t, "GET", platform+"traffic"+rootQuery, f.admin.Credential, "", 200)
+	f.expect(t, "GET", platform+"diagnostics"+query, user.Credential, "", 403)
+	raw := f.expect(t, "GET", platform+"diagnostics"+rootQuery, f.admin.Credential, "", 200)
+	var diagnostic struct {
+		Route struct {
+			Instances []struct {
+				ID       string
+				Capacity int
+			}
+		}
+	}
+	check(t, json.Unmarshal(raw, &diagnostic))
+	if len(diagnostic.Route.Instances) != 2 || diagnostic.Route.Instances[0].Capacity != 8 ||
+		bytes.Contains(raw, []byte(user.TenantID)) || bytes.Contains(raw, []byte(user.UserID)) {
+		t.Fatal("invalid diagnostics snapshot")
+	}
 	denied := 403
 	set := func(resource string, block bool, status int) {
 		t.Helper()

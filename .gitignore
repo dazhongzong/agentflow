@@ -16,3 +16,6 @@
 *.swp
 *.swo
 *~
+
+/frontend/node_modules/
+/internal/httpapi/web/dist/

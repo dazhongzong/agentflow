@@ -11,6 +11,7 @@ type instances struct {
 }
 
 func (m *Metrics) TrackPool(pool *routing.Pool) {
+	m.pool = pool
 	m.registry.MustRegister(instances{pool, prometheus.NewDesc("agentflow_instance_state", "Current per-instance routing state.", []string{"endpoint", "field"}, nil)})
 }
 func (i instances) Describe(c chan<- *prometheus.Desc) { c <- i.desc }
@@ -30,4 +31,12 @@ func (i instances) Collect(c chan<- prometheus.Metric) {
 			c <- prometheus.MustNewConstMetric(i.desc, prometheus.GaugeValue, v, s.ID, field)
 		}
 	}
+}
+
+// TrackWorker registers a read-only local snapshot before serving requests.
+func (m *Metrics) TrackWorker(model string, snapshot func() (string, int)) {
+	if m.workers == nil {
+		m.workers = make(map[string]func() (string, int))
+	}
+	m.workers[model] = snapshot
 }

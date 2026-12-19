@@ -130,6 +130,9 @@ func TestBillingConcurrentBudgetAndIdempotency(t *testing.T) {
 	wg.Wait()
 	expect(t, store.Finish(ctx, id, first, Evidence{Kind: NotExecuted}), ErrConflict)
 	must(t, store.Finish(ctx, id, second, Evidence{Kind: NotExecuted}))
+	// Sufficient balance exercises the unique-key path for closed requests.
+	expect(t, store.Reserve(ctx, id, first, MockModel, MockPriceVersion), ErrReplay)
+	expect(t, store.Reserve(ctx, id, second, MockModel, "other"), ErrConflict)
 	assertAccount(t, ctx, database, id, Account{Initial: 128, Available: 110, Spent: 18})
 }
 

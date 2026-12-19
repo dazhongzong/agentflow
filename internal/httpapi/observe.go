@@ -22,7 +22,7 @@ type observation struct {
 	write                        time.Duration
 	start                        time.Time
 	ttft, admit, reserve, finish time.Duration
-	mode, outcome, result        string
+	mode, outcome, result, model string
 	evidence                     billing.Evidence
 	quotaFailed                  bool
 }

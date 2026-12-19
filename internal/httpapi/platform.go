@@ -18,6 +18,7 @@ type trafficBucket struct {
 	Requests, Errors int
 	Output           int64
 	TotalMS          float64
+	models           map[string]*modelStats
 }
 type trafficTrend struct {
 	mu     sync.Mutex
@@ -31,6 +32,15 @@ func (t *trafficTrend) add(now time.Time, d time.Duration, o *observation) {
 	p := &t.points[tick%int64(len(t.points))]
 	if p.Start != tick*5 {
 		*p = trafficBucket{Start: tick * 5}
+	}
+	if o.model != "" {
+		if p.models == nil {
+			p.models = make(map[string]*modelStats)
+		}
+		if p.models[o.model] == nil {
+			p.models[o.model] = new(modelStats)
+		}
+		p.models[o.model].record(d, o)
 	}
 	p.Requests++
 	p.TotalMS += float64(d) / float64(time.Millisecond)
@@ -50,6 +60,7 @@ func (t *trafficTrend) snapshot(now time.Time) []trafficBucket {
 		p := t.points[tick%int64(len(t.points))]
 		if p.Start == tick*5 {
 			out[i] = p
+			out[i].models = nil
 		} else {
 			out[i].Start = tick * 5
 		}
@@ -64,6 +75,10 @@ func registerPlatform(admin *gin.RouterGroup, db *gorm.DB, models *model.Registr
 			return
 		}
 		c.Next()
+	})
+	group.GET("/diagnostics", func(c *gin.Context) {
+		c.Header("Cache-Control", "no-store")
+		c.JSON(200, metrics.diagnostics(time.Now()))
 	})
 	group.GET("/traffic", func(c *gin.Context) { c.JSON(200, metrics.trend.snapshot(time.Now())) })
 	group.GET("/overview", func(c *gin.Context) {

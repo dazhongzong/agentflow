@@ -24,7 +24,17 @@ test:
 test-race:
 	go test -race -count=1 -timeout=60s ./...
 
-build:
+.PHONY: frontend frontend-test
+frontend/node_modules/.installed: frontend/package.json frontend/package-lock.json
+	cd frontend && npm ci --ignore-scripts --no-audit --no-fund && touch node_modules/.installed
+
+frontend: frontend/node_modules/.installed
+	cd frontend && npm run build
+
+frontend-test: frontend/node_modules/.installed
+	cd frontend && npm test
+
+build: frontend
 	go build -o "$(API_BINARY)" ./cmd/api
 
 build-migrate:
@@ -63,11 +73,11 @@ load: build build-migrate
 test-db: build build-migrate
 	timeout --kill-after=40s 240s bash scripts/smoke.sh integration "./$(API_BINARY)" "./$(MIGRATE_BINARY)"
 
-check: fmt-check vet test test-race test-db
+check: frontend frontend-test fmt-check vet test test-race test-db
 
 WEB_COMPOSE = docker compose -p agentflow-web -f deploy/compose/compose.yml -f deploy/compose/web.yml
 .PHONY: web web-stop
-web:
+web: frontend
 	CGO_ENABLED=0 GOOS=linux go build -o bin/web-api ./cmd/api
 	CGO_ENABLED=0 GOOS=linux go build -o bin/web-migrate ./cmd/migrate
 	CGO_ENABLED=0 GOOS=linux go build -o bin/web-govern ./cmd/govern

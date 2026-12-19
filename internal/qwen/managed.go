@@ -96,3 +96,18 @@ func (m *Managed) OpenStream(ctx context.Context, r model.CompletionRequest) (mo
 func (m *Managed) Complete(ctx context.Context, r model.CompletionRequest) (model.CompletionResponse, error) {
 	return complete(ctx, m, r)
 }
+
+// Status never starts or probes a process. A cold provider has no persistent
+// worker whose health can be asserted between calls.
+func (p *Provider) Status() (string, int) { return "cold", len(p.slot) }
+
+func (m *Managed) Status() (string, int) {
+	w := m.current.Load()
+	if w == nil || w.closed.Load() {
+		return "recovering", 0
+	}
+	if w.busy.Load() {
+		return "ready", 1
+	}
+	return "ready", 0
+}
