@@ -1,7 +1,18 @@
-import { Component, lazy, Suspense, useEffect, type ReactNode } from "react";
+import {
+  Component,
+  lazy,
+  Suspense,
+  useEffect,
+  useState,
+  type ReactNode,
+} from "react";
 import { createRoot } from "react-dom/client";
 import { BrowserRouter, Link, useLocation, useNavigate } from "react-router";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  QueryClient,
+  QueryClientProvider,
+  useQueryClient,
+} from "@tanstack/react-query";
 import {
   Menu,
   LogOut,
@@ -42,12 +53,22 @@ import "./style.css";
 const Office = lazy(() => import("./Office")),
   Governance = lazy(() => import("./Governance"));
 const Workspace = lazy(() => import("./Workspace"));
-const query = new QueryClient({
-  defaultOptions: {
-    queries: { retry: false, refetchOnWindowFocus: false },
-    mutations: { retry: false },
-  },
-});
+function SessionWorkspace() {
+  const [query] = useState(
+    () =>
+      new QueryClient({
+        defaultOptions: {
+          queries: { retry: false, refetchOnWindowFocus: false },
+          mutations: { retry: false },
+        },
+      }),
+  );
+  return (
+    <QueryClientProvider client={query}>
+      <Shell />
+    </QueryClientProvider>
+  );
+}
 type Item = [string, string, LucideIcon];
 const personal: Item[] = [
   ["/", "对话", MessageSquare],
@@ -149,6 +170,7 @@ class PanelBoundary extends Component<{ children: ReactNode }> {
   }
 }
 function Shell() {
+  const query = useQueryClient();
   const path = useLocation().pathname,
     go = useNavigate(),
     h = useHistory(),
@@ -330,10 +352,14 @@ function Shell() {
 }
 function App() {
   const { session, dark, notice } = useApp(),
-    { pathname } = useLocation();
+    route = useLocation();
   return (
     <div className={dark ? "night" : ""}>
-      {session ? <Shell /> : <Auth key={pathname} />}
+      {session ? (
+        <SessionWorkspace key={session.tenant_id + "." + session.user_id} />
+      ) : (
+        <Auth key={route.key} />
+      )}
       {notice && (
         <div className="toast" role="status">
           {notice}
@@ -343,9 +369,7 @@ function App() {
   );
 }
 createRoot(document.getElementById("root")!).render(
-  <QueryClientProvider client={query}>
-    <BrowserRouter>
-      <App />
-    </BrowserRouter>
-  </QueryClientProvider>,
+  <BrowserRouter>
+    <App />
+  </BrowserRouter>,
 );

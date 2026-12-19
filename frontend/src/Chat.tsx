@@ -14,6 +14,7 @@ import {
 import {
   useApp,
   update,
+  updateSession,
   admin,
   current,
   type Issued,
@@ -25,6 +26,7 @@ import { streamChat } from "./stream";
 import { Answer } from "./Answer";
 
 function Connection({ close }: { close: () => void }) {
+  const owner = current();
   const [value, set] = useState(""),
     { run, pending } = useTask(),
     query = useQueryClient();
@@ -39,7 +41,7 @@ function Connection({ close }: { close: () => void }) {
         scopes: ["chat:completions"],
         ttl_seconds: 3600,
       });
-      update({ key: result.key, keyInfo: result.metadata });
+      updateSession(owner, { key: result.key, keyInfo: result.metadata });
       void query.invalidateQueries({ queryKey: ["keys"] });
       close();
     });
@@ -64,7 +66,7 @@ function Connection({ close }: { close: () => void }) {
         <button
           disabled={!value.trim() || pending}
           onClick={() => {
-            update({ key: value.trim(), keyInfo: undefined });
+            updateSession(owner, { key: value.trim(), keyInfo: undefined });
             close();
           }}
         >
@@ -140,6 +142,7 @@ export function Conversation({
       setConnect(true);
       return;
     }
+    const owner = current();
     const id = crypto.randomUUID(),
       ctrl = new AbortController();
     active.current = ctrl;
@@ -179,7 +182,7 @@ export function Conversation({
           turn.answer = text;
           h.setActive(snapshot());
         },
-        current().tenant_id,
+        owner.tenant_id,
       );
       turn.complete = !!result.text;
       turn.answer = result.text || "模型没有返回文本";
@@ -198,7 +201,8 @@ export function Conversation({
             !(err instanceof Error)
           ? "网络或数据流中断"
           : err.message;
-      if (reason.includes("密钥失效")) update({ key: "", keyInfo: undefined });
+      if (reason.includes("密钥失效"))
+        updateSession(owner, { key: "", keyInfo: undefined });
       turn.answer ||= reason;
       turn.meta +=
         " · " +
@@ -207,7 +211,7 @@ export function Conversation({
     } finally {
       clearTimeout(deadline);
       active.current = null;
-      update({ busy: false });
+      updateSession(owner, { busy: false });
       const next = snapshot();
       h.setActive(next);
       h.change([next, ...h.chats.filter((c) => c !== chat)]);

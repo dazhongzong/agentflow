@@ -30,3 +30,4 @@ jobs:
           package-manager-cache: false
       - run: make frontend-test
       - run: make check
+      - run: npm --prefix frontend run test:browser

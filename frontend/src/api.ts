@@ -47,6 +47,7 @@ export async function request<T>(
   path: string,
   token?: string,
   body?: unknown,
+  signal?: AbortSignal,
 ): Promise<T> {
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
@@ -56,6 +57,7 @@ export async function request<T>(
     method: body === undefined ? "GET" : "POST",
     headers,
     body: JSON.stringify(body),
+    signal,
     cache: "no-store",
     redirect: "error",
   });
@@ -98,6 +100,25 @@ export const useApp = create<State>(() => ({
   drawer: false,
 }));
 export const update = useApp.setState;
+// Replace identity and all page-only session data in one store update.
+export function startSession(session: Session) {
+  update({
+    session,
+    key: "",
+    keyInfo: undefined,
+    busy: false,
+    drawer: false,
+    notice: "",
+  });
+}
+
+// A key request or stream started by an earlier session may finish late.
+export function updateSession(
+  owner: Session,
+  patch: Partial<Pick<State, "key" | "keyInfo" | "busy">>,
+) {
+  if (useApp.getState().session === owner) update(patch);
+}
 export function current() {
   const s = useApp.getState().session;
   if (!s) throw Error("请先登录");

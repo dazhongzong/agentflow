@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useLayoutEffect, useRef, useState, type FormEvent } from "react";
 import { Link, useLocation, useNavigate } from "react-router";
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
@@ -11,7 +11,7 @@ import {
   ShieldCheck,
 } from "lucide-react";
 import { Logo, Theme } from "./ui";
-import { update, request, HttpError, type Session } from "./api";
+import { startSession, useApp, request, HttpError, type Session } from "./api";
 import { authSchema, bytes, type Credentials } from "./authSchema";
 
 export function Weave() {
@@ -75,27 +75,43 @@ export default function Auth() {
             Number(/[^a-z0-9]/i.test(pwd)),
         )
       : 0;
-  const submit = handleSubmit(async ({ name, password }) => {
-    try {
-      const session = await request<Session>(
-        "/api/v1/" + (signup ? "register" : "login"),
-        undefined,
-        { name, password },
-      );
-      if (signup) go("/", { replace: true });
-      update({ session: { ...session, name } });
-    } catch (e) {
-      const message =
-        e instanceof HttpError
-          ? e.status === 401
-            ? "用户名或密码不正确，或账户已停用"
-            : e.status === 409 && signup
-              ? "该用户名已注册，请更换或直接登录"
-              : e.message
-          : "连接中断，请检查网络。若已注册请直接登录";
-      setError("root", { message });
-    }
-  });
+  const pending = useRef<AbortController | null>(null);
+  useLayoutEffect(() => () => pending.current?.abort(), []);
+  function submit(event: FormEvent<HTMLFormElement>) {
+    pending.current?.abort();
+    const controller = new AbortController();
+    pending.current = controller;
+    // Navigation can change the URL before React unmounts the old form.
+    const valid = () =>
+      !controller.signal.aborted &&
+      window.location.pathname === pathname &&
+      !useApp.getState().session;
+    return handleSubmit(async ({ name, password }) => {
+      if (!valid()) return;
+      try {
+        const session = await request<Session>(
+          "/api/v1/" + (signup ? "register" : "login"),
+          undefined,
+          { name, password },
+          controller.signal,
+        );
+        if (!valid()) return;
+        if (signup) go("/", { replace: true });
+        startSession({ ...session, name });
+      } catch (e) {
+        if (!valid()) return;
+        const message =
+          e instanceof HttpError
+            ? e.status === 401
+              ? "用户名或密码不正确，或账户已停用"
+              : e.status === 409 && signup
+                ? "该用户名已注册，请更换或直接登录"
+                : e.message
+            : "连接中断，请检查网络。若已注册请直接登录";
+        setError("root", { message });
+      }
+    })(event);
+  }
   return (
     <main className="auth">
       <section className="intro">

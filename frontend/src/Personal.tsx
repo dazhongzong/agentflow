@@ -9,7 +9,7 @@ import {
   date,
   admin,
   useApp,
-  update,
+  updateSession,
   notify,
   scopes,
   type Key,
@@ -62,11 +62,12 @@ export function Models({ choose }: { choose: (m: string) => void }) {
 }
 
 export function Keys() {
+  const owner = current();
   const [after, setAfter] = useState(""),
     [selected, setSelected] = useState(scopes),
     [secret, setSecret] = useState("");
   const { data, error, refetch } = useQuery({
-    queryKey: ["keys", current().tenant_id, after],
+    queryKey: ["keys", owner.tenant_id, after],
     queryFn: () =>
       admin<{ keys: Key[] | null; next_after?: string }>(
         "keys",
@@ -79,7 +80,7 @@ export function Keys() {
     { keyInfo, busy } = useApp();
   function reveal(d: Issued) {
     if (d.metadata.scopes.includes("chat:completions"))
-      update({ key: d.key, keyInfo: d.metadata });
+      updateSession(owner, { key: d.key, keyInfo: d.metadata });
     setSecret(d.key);
   }
   function action(k: Key, op: "rotate" | "revoke") {
@@ -97,7 +98,8 @@ export function Keys() {
         "keys/" + k.id + "/" + op,
         op === "rotate" ? { grace_seconds: 0 } : {},
       );
-      if (k.id === keyInfo?.id) update({ key: "", keyInfo: undefined });
+      if (k.id === keyInfo?.id)
+        updateSession(owner, { key: "", keyInfo: undefined });
       if (result) reveal(result);
       await query.invalidateQueries({ queryKey: ["keys"] });
     });
