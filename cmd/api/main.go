@@ -126,7 +126,7 @@ func run(logger *slog.Logger) (err error) {
 	}
 	defer func() { err = errors.Join(err, redisClient.Close()) }()
 	limiter, err := quota.New(redisClient.Redis, quota.Limits{
-		RPM: cfg.Traffic.RPM, TPM: cfg.Traffic.TPM, Inflight: cfg.Traffic.Inflight,
+		RPM: cfg.Traffic.RPM, TPM: cfg.Traffic.TPM, Inflight: cfg.Traffic.Inflight, GlobalInflight: cfg.Traffic.GlobalInflight,
 	})
 	if err != nil {
 		return err

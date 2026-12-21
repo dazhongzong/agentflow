@@ -27,6 +27,11 @@ import (
 
 func quotaFixture(t *testing.T, provider model.Provider, hook redis.Hook) (*httptest.Server, *redis.Client, string) {
 	t.Helper()
+	return quotaServer(t, provider, hook, quota.Limits{RPM: 60, TPM: 300, Inflight: 1, GlobalInflight: 64})
+}
+
+func quotaServer(t *testing.T, provider model.Provider, hook redis.Hook, limits quota.Limits) (*httptest.Server, *redis.Client, string) {
+	t.Helper()
 	addr := os.Getenv("AF_REDIS_ADDR")
 	if addr == "" {
 		t.Fatal("AF_REDIS_ADDR is required for Redis integration tests")
@@ -37,7 +42,7 @@ func quotaFixture(t *testing.T, provider model.Provider, hook redis.Hook) (*http
 	if hook != nil {
 		client.AddHook(hook)
 	}
-	limiter, err := quota.New(client, quota.Limits{RPM: 60, TPM: 300, Inflight: 1})
+	limiter, err := quota.New(client, limits)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -115,6 +120,40 @@ func expectQuotaCounters(t *testing.T, ctx context.Context, client *redis.Client
 	}
 	if rpm != wantRPM || tpm != wantTPM {
 		t.Fatalf("quota counters = %d/%d, want %d/%d", rpm, tpm, wantRPM, wantTPM)
+	}
+}
+
+func TestQuotaClusterOverload(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	limits := quota.Limits{RPM: 60, TPM: 300, Inflight: 4, GlobalInflight: 1}
+	server, client, prefix := quotaServer(t, model.Mock{}, nil, limits)
+	q, err := quota.New(client, limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := rand.Text()
+	defer func() {
+		if err := client.Del(ctx, "af:quota:{"+other+"}:windows", "af:quota:{"+other+"}:requests", "af:quota:{"+other+"}:inflight").Err(); err != nil {
+			t.Error(err)
+		}
+	}()
+	if err := q.Reserve(ctx, other, "held"); err != nil {
+		t.Fatal(err)
+	}
+	defer q.Settle(ctx, other, "held", 0)
+	res := quotaPost(t, ctx, server, streamRequest)
+	data, err := io.ReadAll(res.Body)
+	if err != nil || res.StatusCode != 503 || !strings.Contains(string(data), "cluster_overloaded") {
+		t.Fatalf("status=%d body=%s err=%v", res.StatusCode, data, err)
+	}
+	expectQuotaCounters(t, ctx, client, prefix, 0, 0)
+	if err := q.Settle(ctx, other, "held", 0); err != nil {
+		t.Fatal(err)
+	}
+	next := quotaPost(t, ctx, server, quotaRequest)
+	if next.StatusCode != 200 {
+		t.Fatalf("slot unavailable after settlement: %d", next.StatusCode)
 	}
 }
 

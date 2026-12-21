@@ -291,7 +291,7 @@ func TestGateway(t *testing.T) {
 	f.expect(t, "POST", chat, key, ordinary, 402)
 	f.open(t)
 	// Occupy the sole slot via the public limiter in this isolated test tenant.
-	limiter, err := quota.New(f.redis.Redis, quota.Limits{RPM: 1000000, TPM: 10000000, Inflight: 1})
+	limiter, err := quota.New(f.redis.Redis, quota.Limits{RPM: 1000000, TPM: 10000000, Inflight: 1, GlobalInflight: 64})
 	check(t, err)
 	id := rand.Text()
 	check(t, limiter.Reserve(t.Context(), f.admin.TenantID, id))

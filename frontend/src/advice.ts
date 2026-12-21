@@ -1,4 +1,6 @@
 export const advice: Record<string, string> = {
+  gateway_overloaded: "当前网关并发已满，请稍后重试",
+  cluster_overloaded: "推理集群并发已满，请稍后重试",
   quota_exceeded: "超过配额或并发上限，检查租户配额和在途请求",
   quota_unavailable: "配额服务不可用，检查 Redis 连接及响应时间",
   insufficient_budget: "预算不足，核对可用额度与预留",

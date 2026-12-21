@@ -1,4 +1,6 @@
-local windows, requests, inflight = unpack(KEYS)
+local windows, requests, inflight, global = unpack(KEYS)
+-- Request IDs are unique within a tenant. Namespace shared leases by tenant key.
+local member = inflight .. ':' .. ARGV[1]
 local id, actual = ARGV[1], tonumber(ARGV[2])
 local record = redis.call('HGET', requests, id)
 if not record or record == 'done' then
@@ -14,4 +16,5 @@ if actual >= 0 then
 end
 redis.call('HSETEX', requests, 'KEEPTTL', 'FIELDS', 1, id, 'done')
 redis.call('ZREM', inflight, id)
+redis.call('ZREM', global, member)
 return 1

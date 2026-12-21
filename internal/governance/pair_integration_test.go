@@ -71,7 +71,7 @@ func TestQwenPair(t *testing.T) {
 	cache, err := redis.Open(ctx, cfg.Redis)
 	check(err)
 	defer cache.Close()
-	limiter, err := quota.New(cache.Redis, quota.Limits{RPM: 60, TPM: 20000, Inflight: 1})
+	limiter, err := quota.New(cache.Redis, quota.Limits{RPM: 60, TPM: 20000, Inflight: 1, GlobalInflight: 64})
 	check(err)
 	users := auth.NewService(auth.NewPostgresStore(d.GORM))
 	user := func() auth.IssuedOperator {

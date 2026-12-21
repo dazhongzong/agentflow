@@ -225,6 +225,8 @@ func writeInferenceError(c *gin.Context, err error) {
 	case errors.Is(err, billing.ErrUnavailable), errors.Is(err, billing.ErrReplay),
 		errors.Is(err, billing.ErrConflict), errors.Is(err, billing.ErrInvalid), errors.Is(err, billing.ErrNotFound):
 		writeError(c, http.StatusServiceUnavailable, "billing_unavailable", "billing unavailable")
+	case errors.Is(err, quota.ErrGlobalExceeded):
+		writeError(c, http.StatusServiceUnavailable, "cluster_overloaded", "inference cluster is busy")
 	case errors.Is(err, quota.ErrExceeded):
 		writeError(c, http.StatusTooManyRequests, "quota_exceeded", "tenant quota exceeded")
 	case errors.Is(err, quota.ErrDuplicate), errors.Is(err, quota.ErrUnavailable):

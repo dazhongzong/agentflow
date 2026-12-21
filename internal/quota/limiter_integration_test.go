@@ -38,7 +38,7 @@ func tenantKey(t *testing.T, client *redis.Client) string {
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
-		if err := client.Del(ctx, keys(tenant)...).Err(); err != nil {
+		if err := client.Del(ctx, tenantKeys(tenant)...).Err(); err != nil {
 			t.Errorf("clean Redis quota keys: %v", err)
 		}
 	})
@@ -51,6 +51,14 @@ func limiter(t *testing.T, client *redis.Client, limits Limits) *Limiter {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Never clean up or advance the clock of a shared production lease set.
+	globalKey := "af:test:global:" + rand.Text()
+	l.globalKey = globalKey
+	t.Cleanup(func() {
+		if err := client.Del(context.Background(), globalKey).Err(); err != nil {
+			t.Error(err)
+		}
+	})
 	return l
 }
 
@@ -59,7 +67,8 @@ func TestQuotaMultiReplicaCompetition(t *testing.T) {
 	defer cancel()
 	a, b := redisClient(t), redisClient(t)
 	tenant, other := tenantKey(t, a), tenantKey(t, a)
-	replicas := []*Limiter{limiter(t, a, Limits{60, 300, 4}), limiter(t, b, Limits{60, 300, 4})}
+	replicas := []*Limiter{limiter(t, a, Limits{60, 300, 4, 64}), limiter(t, b, Limits{60, 300, 4, 64})}
+	replicas[1].globalKey = replicas[0].globalKey
 	var workers sync.WaitGroup
 	var admitted atomic.Int32
 	var firstID atomic.Pointer[string]
@@ -104,13 +113,87 @@ func TestQuotaMultiReplicaCompetition(t *testing.T) {
 	}
 }
 
+func TestQuotaGlobalCompetition(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	a, b := redisClient(t), redisClient(t)
+	limits := Limits{RPM: 60, TPM: 300, Inflight: 4, GlobalInflight: 3}
+	x, y := limiter(t, a, limits), limiter(t, b, limits)
+	y.globalKey = x.globalKey
+	// An expired backlog larger than one reclamation batch must not block admission.
+	var expired []redis.Z
+	for i := range 80 {
+		expired = append(expired, redis.Z{Member: strconv.Itoa(i), Score: 1})
+	}
+	if err := a.ZAdd(ctx, x.globalKey, expired...).Err(); err != nil {
+		t.Fatal(err)
+	}
+	probe := tenantKey(t, a)
+	if err := x.Reserve(ctx, probe, "probe"); err != nil {
+		t.Fatalf("expired backlog blocked admission: %v", err)
+	}
+	if err := y.Settle(ctx, probe, "probe", 0); err != nil {
+		t.Fatal(err)
+	}
+	const id = "same-id"
+	start := make(chan struct{})
+	winners := make(chan string, 32)
+	var wg sync.WaitGroup
+	for i := range cap(winners) {
+		tenant := tenantKey(t, a)
+		replica := []*Limiter{x, y}[i%2]
+		wg.Go(func() {
+			<-start
+			err := replica.Reserve(ctx, tenant, id)
+			if err == nil {
+				winners <- tenant
+				return
+			}
+			if !errors.Is(err, ErrGlobalExceeded) {
+				t.Errorf("unexpected rejection: %v", err)
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+	if len(winners) != limits.GlobalInflight {
+		t.Fatalf("admitted %d requests", len(winners))
+	}
+	other := tenantKey(t, a)
+	if err := x.Reserve(ctx, other, id); !errors.Is(err, ErrGlobalExceeded) {
+		t.Fatalf("full cluster: %v", err)
+	}
+	k := x.keys(other)
+	if n, err := a.Exists(ctx, k[1], k[2]).Result(); err != nil || n != 0 {
+		t.Fatalf("denial wrote request or lease: %d (%v)", n, err)
+	}
+	if n, err := a.HLen(ctx, k[0]).Result(); err != nil || n != 1 {
+		t.Fatalf("expected only clock, got %d fields (%v)", n, err)
+	}
+	winner := <-winners
+	for _, replica := range []*Limiter{y, x} {
+		if err := replica.Settle(ctx, winner, id, UnknownUsage); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := x.Reserve(ctx, other, id); err != nil {
+		t.Fatalf("released slot unavailable: %v", err)
+	}
+	if err := y.Reserve(ctx, other, "next"); !errors.Is(err, ErrGlobalExceeded) {
+		t.Fatalf("double release: %v", err)
+	}
+	if ttl, err := a.PTTL(ctx, x.globalKey).Result(); err != nil || ttl <= 0 || ttl > 180*time.Second {
+		t.Fatalf("global TTL %v (%v)", ttl, err)
+	}
+}
+
 func TestQuotaWindowsExpiryAndStateLoss(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	client := redisClient(t)
 	tenant := tenantKey(t, client)
-	k := keys(tenant)
-	l := limiter(t, client, Limits{2, 16, 2})
+	l := limiter(t, client, Limits{2, 16, 2, 3})
+	k := l.keys(tenant)
 	redisTime, err := client.Time(ctx).Result()
 	if err != nil {
 		t.Fatal(err)
@@ -122,7 +205,7 @@ func TestQuotaWindowsExpiryAndStateLoss(t *testing.T) {
 	reserveAt := func(sec int64, id string, want int) {
 		t.Helper()
 		lua := strings.Replace(admitLua, "redis.call('TIME')", fmt.Sprintf("{%d, 0}", sec), 1)
-		got, err := redis.NewScript(lua).Run(ctx, client, k, id, 2, 16, 2, MockEstimate).Int()
+		got, err := redis.NewScript(lua).Run(ctx, client, k, id, 2, 16, 2, MockEstimate, l.limits.GlobalInflight).Int()
 		if err != nil || got != want {
 			t.Fatalf("reserve %s at %d: got %d, want %d, err=%v", id, sec, got, want, err)
 		}
@@ -164,6 +247,9 @@ func TestQuotaWindowsExpiryAndStateLoss(t *testing.T) {
 	if got, err := client.ZCard(ctx, k[2]).Result(); err != nil || got != 1 {
 		t.Fatalf("expired leases were not reclaimed: %d (%v)", got, err)
 	}
+	if got, err := client.ZCard(ctx, k[3]).Result(); err != nil || got != 1 {
+		t.Fatalf("global leases after expiry = %d (%v)", got, err)
+	}
 	reserveAt(now+180, "crashed", -2) // The 240s receipt outlives the 180s lease.
 	if err := client.Del(ctx, k...).Err(); err != nil {
 		t.Fatal(err)
@@ -180,8 +266,8 @@ func TestQuotaRPMAndTPMLimits(t *testing.T) {
 		name   string
 		limits Limits
 	}{
-		{"rpm", Limits{1, 300, 4}},
-		{"tpm", Limits{60, 8, 4}},
+		{"rpm", Limits{1, 300, 4, 64}},
+		{"tpm", Limits{60, 8, 4, 64}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tenant := tenantKey(t, client)
@@ -191,7 +277,7 @@ func TestQuotaRPMAndTPMLimits(t *testing.T) {
 			s := redis.NewScript(lua)
 			reserve := func(id string) int {
 				t.Helper()
-				v, err := s.Run(ctx, client, keys(tenant), id, tc.limits.RPM, tc.limits.TPM, tc.limits.Inflight, MockEstimate).Int()
+				v, err := s.Run(ctx, client, l.keys(tenant), id, tc.limits.RPM, tc.limits.TPM, tc.limits.Inflight, MockEstimate, l.limits.GlobalInflight).Int()
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -206,7 +292,7 @@ func TestQuotaRPMAndTPMLimits(t *testing.T) {
 			if reserve("next") != 0 {
 				t.Fatal("admission exceeded the selected limit")
 			}
-			if n, err := client.ZCard(ctx, keys(tenant)[2]).Result(); err != nil || n != 0 {
+			if n, err := client.ZCard(ctx, l.keys(tenant)[2]).Result(); err != nil || n != 0 {
 				t.Fatalf("denial left inflight state: %d (%v)", n, err)
 			}
 		})

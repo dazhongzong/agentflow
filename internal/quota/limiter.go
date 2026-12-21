@@ -16,9 +16,10 @@ const (
 )
 
 var (
-	ErrExceeded    = errors.New("tenant quota exceeded")
-	ErrDuplicate   = errors.New("request quota already reserved or settled")
-	ErrUnavailable = errors.New("tenant quota unavailable")
+	ErrGlobalExceeded = errors.New("cluster concurrency exceeded")
+	ErrExceeded       = errors.New("tenant quota exceeded")
+	ErrDuplicate      = errors.New("request quota already reserved or settled")
+	ErrUnavailable    = errors.New("tenant quota unavailable")
 )
 
 //go:embed admit.lua
@@ -31,12 +32,13 @@ var admitScript = redis.NewScript(admitLua)
 var settleScript = redis.NewScript(settleLua)
 
 type Limits struct {
-	RPM, TPM, Inflight int
+	RPM, TPM, Inflight, GlobalInflight int
 }
 
 type Limiter struct {
-	client redis.Scripter
-	limits Limits
+	globalKey string
+	client    redis.Scripter
+	limits    Limits
 }
 
 func New(client redis.Scripter, limits Limits) (*Limiter, error) {
@@ -44,12 +46,19 @@ func New(client redis.Scripter, limits Limits) (*Limiter, error) {
 		limits.Inflight < 1 || limits.Inflight > MaxInflight {
 		return nil, errors.New("invalid tenant quota limits")
 	}
-	return &Limiter{client: client, limits: limits}, nil
+	if limits.GlobalInflight < 1 || limits.GlobalInflight > 1_000_000_000 {
+		return nil, errors.New("invalid global concurrency limit")
+	}
+	return &Limiter{globalKey: "af:quota:global:inflight", client: client, limits: limits}, nil
 }
 
-func keys(tenant string) []string {
+func tenantKeys(tenant string) []string {
 	prefix := "af:quota:{" + tenant + "}:"
 	return []string{prefix + "windows", prefix + "requests", prefix + "inflight"}
+}
+
+func (l *Limiter) keys(tenant string) []string {
+	return append(tenantKeys(tenant), l.globalKey)
 }
 
 // Reserve grants execution at most once per server-generated request ID.
@@ -60,7 +69,7 @@ func (l *Limiter) ReserveTokens(ctx context.Context, tenant, id string, estimate
 	if estimate < 1 || estimate > MaxTokens {
 		return ErrUnavailable
 	}
-	result, err := admitScript.Run(ctx, l.client, keys(tenant), id, l.limits.RPM, l.limits.TPM, l.limits.Inflight, estimate).Int()
+	result, err := admitScript.Run(ctx, l.client, l.keys(tenant), id, l.limits.RPM, l.limits.TPM, l.limits.Inflight, estimate, l.limits.GlobalInflight).Int()
 	if err != nil {
 		return ErrUnavailable
 	}
@@ -69,6 +78,8 @@ func (l *Limiter) ReserveTokens(ctx context.Context, tenant, id string, estimate
 		return nil
 	case 0:
 		return ErrExceeded
+	case -3:
+		return ErrGlobalExceeded
 	case -2:
 		return ErrDuplicate
 	default:
@@ -76,13 +87,13 @@ func (l *Limiter) ReserveTokens(ctx context.Context, tenant, id string, estimate
 	}
 }
 
-// Settle releases the lease and reconciles TPM in the original window.
+// Settle releases both leases and reconciles TPM in the original window.
 // UnknownUsage retains the estimate. Zero refunds it when execution is ruled out.
 func (l *Limiter) Settle(ctx context.Context, tenant, id string, actual int) error {
 	if actual < UnknownUsage || actual > MaxTokens {
 		return errors.New("invalid quota settlement")
 	}
-	if err := settleScript.Run(ctx, l.client, keys(tenant), id, actual).Err(); err != nil {
+	if err := settleScript.Run(ctx, l.client, l.keys(tenant), id, actual).Err(); err != nil {
 		return ErrUnavailable
 	}
 	return nil
