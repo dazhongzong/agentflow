@@ -28,7 +28,7 @@ Reserved 表示已冻结。可信 usage 在预留范围内转为 Settled 并退�
 
 ## Redis
 
-配额模块使用 `af:quota:{tenant}:windows` 与 `...:requests` 两个 Hash 保存固定窗口计数和请求记录，`...:inflight` ZSet 保存租约截止时间。Lua 在同一哈希槽内检查并更新三种额度。每次扫描最多 64 个过期租约，正常租约 180 秒，幂等凭据 240 秒，窗口字段保留 300 秒以支持跨窗口结算。Redis TIME 决定 60 秒窗口，窗口不会随请求滑动。
+配额模块使用 `af:quota:{tenant}:windows` 与 `...:requests` 两个 Hash 保存固定窗口计数和请求记录，`...:inflight` ZSet 保存租约截止时间。全局 ZSet `af:quota:global:inflight` 用租户键和服务端请求 ID 标识每次推理。准入脚本原子检查集群并发和租户配额，通过后同时占用两层名额。结算脚本同时释放两层名额。每个集合每次最多清理 64 个过期租约，全局计数只统计未到期成员，正常租约 180 秒，幂等凭据 240 秒，窗口字段保留 300 秒以支持跨窗口结算。Redis TIME 决定 60 秒窗口，窗口不会随请求滑动。
 
 每个已准入 Mock 请求计 1 RPM 并预留 8 Token。非流式成功结果或到达合法 DONE 的 SSE 按可信上游 usage 修正原窗口，与 include_usage 无关。缺失或不可信 usage 保留预估，明确未执行时仅退还 TPM。SSE 持有租约直至上游关闭。清理使用独立 1 秒 Context，无法确认清理时由租约回收。API Key 仍由 PostgreSQL 实时校验。默认 RPM/TPM/Inflight 为 60/300/4，Inflight 最大 64。Redis 需使用 8.2 的 Hash 字段过期能力、单写主节点、noeviction 和持久化；保留水位内回拨拒绝准入，前跳可能提前释放租约，状态丢失可能重置额度。异常恢复先隔离流量并排空旧请求。
 
@@ -39,6 +39,10 @@ Reserved 表示已冻结。可信 usage 在预留范围内转为 Settled 并退�
 - 错误使用 HTTP status 及 `{"error":{"message":"…","type":"…","code":"…"}}`，响应头返回请求 ID。错误不泄漏上游密钥或敏感配置。
 
 - 模拟余额不足或账户未开立返回 402 insufficient_budget。PG 异常或预算预留应答未知返回 503 billing_unavailable，预留未确认时不调用 Provider。若 SSE 已提交，结算失败发送脱敏 billing_unavailable 或中止连接，省略 DONE。
+- `AF_GATEWAY_MAX_INFLIGHT` 默认 128，限制单个网关进程内所有租户和模型共享的 `POST /v1/chat/completions` 并发数。鉴权前尝试获取名额，满载立即返回 `503 gateway_overloaded`，不排队、不扣租户配额或预算。名额保留到响应处理和清理结束，包括 SSE。健康检查、模型列表和管理接口不占用名额。各副本独立计数。
+- `agentflow_gateway_inflight` 记录占用的网关名额，`agentflow_chat_requests_total{outcome="gateway_overloaded"}` 统计拒绝次数。
+- `AF_QUOTA_GLOBAL_INFLIGHT` 默认 64。共享同一 Redis 数据库的网关副本须配置相同上限。鉴权和请求校验后、预算预留前检查集群并发，满载返回 `503 cluster_overloaded`，不消耗租户 RPM、TPM 或并发额度。通过 `agentflow_chat_requests_total{outcome="cluster_overloaded"}` 观察拒绝次数。
+- 使用单主 Redis。全局键与租户键跨哈希槽，当前脚本不支持 Redis Cluster 分片。首次升级应先排空旧副本请求再统一切换，旧版本不会登记全局租约。
 - 租户 RPM、TPM 或并发配额超限返回 `429 quota_exceeded`；Redis 异常、重复请求 ID 或预留结果未知返回 `503 quota_unavailable`，且不调用 Provider。所有候选实例不可用或均满载时立即返回 `503 model_unavailable`。实例容量在进程内跨租户共享。
 
 Mock 逻辑模型为 `mock`，启动时从 `AF_MOCK_TENANTS` 读取可访问租户 UUID 列表，缺省无授权，AF_WEB=1 时另为注册租户开放 Mock。模型列表与调用共用授权，未知或未授权模型均返回 404。上游模型名只在 Provider 请求中使用。

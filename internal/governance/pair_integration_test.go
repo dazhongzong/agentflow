@@ -71,7 +71,7 @@ func TestQwenPair(t *testing.T) {
 	cache, err := redis.Open(ctx, cfg.Redis)
 	check(err)
 	defer cache.Close()
-	limiter, err := quota.New(cache.Redis, quota.Limits{RPM: 60, TPM: 20000, Inflight: 1})
+	limiter, err := quota.New(cache.Redis, quota.Limits{RPM: 60, TPM: 20000, Inflight: 1, GlobalInflight: 64})
 	check(err)
 	users := auth.NewService(auth.NewPostgresStore(d.GORM))
 	user := func() auth.IssuedOperator {
@@ -128,7 +128,7 @@ func TestQwenPair(t *testing.T) {
 	router := httpapi.NewObservedRouter(slog.New(slog.DiscardHandler), new(atomic.Bool), metrics)
 	s.Register(router)
 	registry := model.NewRegistry(map[string]model.Binding{model.QwenID: {Upstream: model.QwenID, Provider: pool}}, map[string][]string{tenant: {model.QwenID}})
-	httpapi.RegisterInferenceRoutes(router, users, gateway.NewService(registry, 30*time.Second), limiter, ledger)
+	httpapi.RegisterInferenceRoutes(router, httpapi.GatewayLimit(64, nil), users, gateway.NewService(registry, 30*time.Second), limiter, ledger)
 	if web {
 		check(httpapi.RegisterWeb(router, d.GORM, registry, users, metrics))
 	}

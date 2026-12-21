@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/dazhongzong/agentflow/internal/auth"
@@ -18,11 +19,36 @@ import (
 
 const inferenceBodyLimit = 1 << 20
 
-func RegisterInferenceRoutes(router *gin.Engine, service *auth.Service, inference *gateway.Service, limiter *quota.Limiter, budget budgetStore) {
+// GatewayLimit shares one non-queueing gate across tenants and models.
+// Hold the slot through authentication, streaming and deferred cleanup.
+func GatewayLimit(maxInflight int, metrics *Metrics) gin.HandlerFunc {
+	slots := make(chan struct{}, maxInflight)
+	return func(c *gin.Context) {
+		select {
+		case slots <- struct{}{}:
+			defer func() { <-slots }()
+			if metrics != nil {
+				metrics.gatewayInflight.Inc()
+				defer metrics.gatewayInflight.Dec()
+			}
+			c.Next()
+		default:
+			if c.Request.ProtoMajor == 1 && c.Request.ContentLength != 0 {
+				// Skip HTTP/1's pre-response drain and bound any final Body.Close
+				// read. The original body deadline remains if shortening fails.
+				c.Header("Connection", "close")
+				_ = http.NewResponseController(c.Writer).SetReadDeadline(time.Now())
+			}
+			writeError(c, http.StatusServiceUnavailable, "gateway_overloaded", "gateway is busy")
+		}
+	}
+}
+
+func RegisterInferenceRoutes(router *gin.Engine, limit gin.HandlerFunc, service *auth.Service, inference *gateway.Service, limiter *quota.Limiter, budget budgetStore) {
 	api := inferenceAPI{service: inference, limiter: limiter, budget: budget, readTimeout: 10 * time.Second, streamLimits: streamLimits{first: 15 * time.Second, total: 120 * time.Second, write: 5 * time.Second}}
 	group := router.Group("/v1")
 	group.GET("/models", RequireKey(service, auth.ScopeModelsRead), api.list)
-	group.POST("/chat/completions", api.boundBodyRead, RequireKey(service, auth.ScopeChat), api.complete)
+	group.POST("/chat/completions", api.boundBodyRead, limit, RequireKey(service, auth.ScopeChat), api.complete)
 }
 
 type inferenceAPI struct {
@@ -98,6 +124,7 @@ func (api inferenceAPI) complete(c *gin.Context) {
 		request: ctx, budget: api.budget, tenant: principal.TenantID,
 		id: ledgerID, evidence: billing.Evidence{Kind: billing.NotExecuted},
 	}
+	settle := func() {}
 	if api.limiter != nil {
 		reserve, cancel := context.WithTimeout(ctx, time.Second)
 		started := time.Now()
@@ -114,7 +141,10 @@ func (api inferenceAPI) complete(c *gin.Context) {
 			writeInferenceError(c, err)
 			return
 		}
-		defer api.settleQuota(ctx, principal.TenantID, id, &accounting.evidence)
+		settle = sync.OnceFunc(func() {
+			api.settleQuota(ctx, principal.TenantID, id, &accounting.evidence)
+		})
+		defer settle()
 	}
 	if api.budget != nil {
 		reserve, cancel := context.WithTimeout(ctx, time.Second)
@@ -147,7 +177,7 @@ func (api inferenceAPI) complete(c *gin.Context) {
 		return
 	}
 	if call.Stream {
-		api.stream(c, call, &accounting)
+		api.stream(c, call, &accounting, settle)
 		return
 	}
 	accounting.evidence = billing.Evidence{Kind: billing.Unknown}
@@ -165,6 +195,7 @@ func (api inferenceAPI) complete(c *gin.Context) {
 		writeInferenceError(c, err)
 		return
 	}
+	settle()
 	c.JSON(http.StatusOK, gin.H{
 		"id": "chatcmpl-" + authRequestID(ctx), "object": "chat.completion",
 		"created": time.Now().Unix(), "model": call.Model, "usage": response.Usage,
@@ -194,6 +225,8 @@ func writeInferenceError(c *gin.Context, err error) {
 	case errors.Is(err, billing.ErrUnavailable), errors.Is(err, billing.ErrReplay),
 		errors.Is(err, billing.ErrConflict), errors.Is(err, billing.ErrInvalid), errors.Is(err, billing.ErrNotFound):
 		writeError(c, http.StatusServiceUnavailable, "billing_unavailable", "billing unavailable")
+	case errors.Is(err, quota.ErrGlobalExceeded):
+		writeError(c, http.StatusServiceUnavailable, "cluster_overloaded", "inference cluster is busy")
 	case errors.Is(err, quota.ErrExceeded):
 		writeError(c, http.StatusTooManyRequests, "quota_exceeded", "tenant quota exceeded")
 	case errors.Is(err, quota.ErrDuplicate), errors.Is(err, quota.ErrUnavailable):

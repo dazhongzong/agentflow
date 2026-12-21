@@ -103,7 +103,7 @@ if [[ "$mode" == qwen ]]; then
     AF_TEST_QWEN=1 go test -tags=integration -count=1 -timeout=120s -run "^TestLocalQwen$" -v ./tests/integration
     exit 0
 fi
-unset AF_QUOTA_RPM AF_QUOTA_TPM AF_QUOTA_INFLIGHT AF_MOCK_ENDPOINT_CAPACITY
+unset AF_QUOTA_GLOBAL_INFLIGHT AF_GATEWAY_MAX_INFLIGHT AF_QUOTA_RPM AF_QUOTA_TPM AF_QUOTA_INFLIGHT AF_MOCK_ENDPOINT_CAPACITY
 governance_test() {
     go build -o bin/agentflow-mcp ./cmd/mcp
     AF_TEST_MCP="$(realpath bin/agentflow-mcp)" go test -race -tags=integration -count=1 -timeout=130s -v ./internal/governance

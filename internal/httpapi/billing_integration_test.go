@@ -64,7 +64,7 @@ func newBillingFixture(t *testing.T, amount int64) billingFixture {
 	}
 	r := redis.NewClient(&redis.Options{Addr: addr, Password: os.Getenv("AF_REDIS_PASSWORD"), Protocol: 2, MaxRetries: -1, ContextTimeoutEnabled: true})
 	t.Cleanup(func() { _ = r.Close() })
-	q, err := quota.New(r, quota.Limits{RPM: 60, TPM: 300, Inflight: 1})
+	q, err := quota.New(r, quota.Limits{RPM: 60, TPM: 300, Inflight: 1, GlobalInflight: 64})
 	if err != nil {
 		t.Fatal(err)
 	}
