@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/dazhongzong/agentflow/internal/auth"
@@ -98,6 +99,7 @@ func (api inferenceAPI) complete(c *gin.Context) {
 		request: ctx, budget: api.budget, tenant: principal.TenantID,
 		id: ledgerID, evidence: billing.Evidence{Kind: billing.NotExecuted},
 	}
+	settle := func() {}
 	if api.limiter != nil {
 		reserve, cancel := context.WithTimeout(ctx, time.Second)
 		started := time.Now()
@@ -114,7 +116,10 @@ func (api inferenceAPI) complete(c *gin.Context) {
 			writeInferenceError(c, err)
 			return
 		}
-		defer api.settleQuota(ctx, principal.TenantID, id, &accounting.evidence)
+		settle = sync.OnceFunc(func() {
+			api.settleQuota(ctx, principal.TenantID, id, &accounting.evidence)
+		})
+		defer settle()
 	}
 	if api.budget != nil {
 		reserve, cancel := context.WithTimeout(ctx, time.Second)
@@ -147,7 +152,7 @@ func (api inferenceAPI) complete(c *gin.Context) {
 		return
 	}
 	if call.Stream {
-		api.stream(c, call, &accounting)
+		api.stream(c, call, &accounting, settle)
 		return
 	}
 	accounting.evidence = billing.Evidence{Kind: billing.Unknown}
@@ -165,6 +170,7 @@ func (api inferenceAPI) complete(c *gin.Context) {
 		writeInferenceError(c, err)
 		return
 	}
+	settle()
 	c.JSON(http.StatusOK, gin.H{
 		"id": "chatcmpl-" + authRequestID(ctx), "object": "chat.completion",
 		"created": time.Now().Unix(), "model": call.Model, "usage": response.Usage,

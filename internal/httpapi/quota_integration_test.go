@@ -238,3 +238,39 @@ func TestQuotaUnarySettlement(t *testing.T) {
 		})
 	}
 }
+
+type doneObserver struct {
+	http.ResponseWriter
+	onDone func()
+}
+
+func (w doneObserver) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+func (w doneObserver) Flush()                      { w.ResponseWriter.(http.Flusher).Flush() }
+func (w doneObserver) Write(data []byte) (int, error) {
+	if strings.Contains(string(data), "data: [DONE]") {
+		w.onDone()
+	}
+	return w.ResponseWriter.Write(data)
+}
+
+func TestQuotaReleasedBeforeStreamDone(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	server, observer, prefix := quotaFixture(t, model.Mock{}, nil)
+	var seen atomic.Bool
+	// Inspect the lease synchronously, before the client can see DONE.
+	wrapped := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		server.Config.Handler.ServeHTTP(doneObserver{w, func() {
+			seen.Store(true)
+			if n, err := observer.ZCard(ctx, prefix+"inflight").Result(); err != nil || n != 0 {
+				t.Errorf("inflight at DONE = %d, want 0 (err=%v)", n, err)
+			}
+		}}, r)
+	}))
+	defer wrapped.Close()
+	res := quotaPost(t, ctx, wrapped, streamRequest)
+	body, err := io.ReadAll(res.Body)
+	if err != nil || !seen.Load() || !strings.Contains(string(body), "data: [DONE]") {
+		t.Fatalf("stream completion: %q, %v", body, err)
+	}
+}

@@ -21,7 +21,7 @@ type streamLimits struct {
 	first, total, write time.Duration
 }
 
-func (api inferenceAPI) stream(c *gin.Context, call gateway.Call, accounting *requestAccounting) {
+func (api inferenceAPI) stream(c *gin.Context, call gateway.Call, accounting *requestAccounting, settleQuota func()) {
 	request := c.Request.Context()
 	controller := http.NewResponseController(c.Writer)
 	// The request body has reached EOF. A leftover read deadline would also
@@ -44,7 +44,12 @@ func (api inferenceAPI) stream(c *gin.Context, call gateway.Call, accounting *re
 	accounting.evidence = billing.Evidence{Kind: billing.Unknown}
 	stream, err := call.OpenStream(ctx)
 	if stream != nil {
-		defer func() { cancel(nil); _ = stream.Close() }()
+		defer func() {
+			if stream != nil {
+				cancel(nil)
+				_ = stream.Close()
+			}
+		}()
 	}
 	defer accounting.cleanup()
 	fail := func(err error) {
@@ -83,6 +88,12 @@ func (api inferenceAPI) stream(c *gin.Context, call gateway.Call, accounting *re
 				api.streamFailure(c, ctx, err)
 				return
 			}
+			// A client may start its next request as soon as DONE is visible.
+			// Release the endpoint before returning the tenant slot.
+			completed := stream
+			stream = nil
+			_ = completed.Close()
+			settleQuota()
 		}
 		frame, err := streamFrame(id, created, call, chunk)
 		if err != nil {
