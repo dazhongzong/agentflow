@@ -128,7 +128,7 @@ func TestQwenPair(t *testing.T) {
 	router := httpapi.NewObservedRouter(slog.New(slog.DiscardHandler), new(atomic.Bool), metrics)
 	s.Register(router)
 	registry := model.NewRegistry(map[string]model.Binding{model.QwenID: {Upstream: model.QwenID, Provider: pool}}, map[string][]string{tenant: {model.QwenID}})
-	httpapi.RegisterInferenceRoutes(router, users, gateway.NewService(registry, 30*time.Second), limiter, ledger)
+	httpapi.RegisterInferenceRoutes(router, httpapi.GatewayLimit(64, nil), users, gateway.NewService(registry, 30*time.Second), limiter, ledger)
 	if web {
 		check(httpapi.RegisterWeb(router, d.GORM, registry, users, metrics))
 	}

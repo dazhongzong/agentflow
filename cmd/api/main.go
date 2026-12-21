@@ -188,7 +188,7 @@ func run(logger *slog.Logger) (err error) {
 			return errors.Join(err, listener.Close())
 		}
 	}
-	httpapi.RegisterInferenceRoutes(router, authService, gateway.NewService(models, 30*time.Second), limiter, billing.New(database.GORM))
+	httpapi.RegisterInferenceRoutes(router, httpapi.GatewayLimit(cfg.Traffic.GatewayMaxInflight, metrics), authService, gateway.NewService(models, 30*time.Second), limiter, billing.New(database.GORM))
 	server := &http.Server{
 		Handler:           router,
 		ReadHeaderTimeout: 5 * time.Second,

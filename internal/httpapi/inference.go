@@ -19,11 +19,30 @@ import (
 
 const inferenceBodyLimit = 1 << 20
 
-func RegisterInferenceRoutes(router *gin.Engine, service *auth.Service, inference *gateway.Service, limiter *quota.Limiter, budget budgetStore) {
+// GatewayLimit shares one non-queueing gate across tenants and models.
+// Hold the slot through authentication, streaming and deferred cleanup.
+func GatewayLimit(maxInflight int, metrics *Metrics) gin.HandlerFunc {
+	slots := make(chan struct{}, maxInflight)
+	return func(c *gin.Context) {
+		select {
+		case slots <- struct{}{}:
+			defer func() { <-slots }()
+			if metrics != nil {
+				metrics.gatewayInflight.Inc()
+				defer metrics.gatewayInflight.Dec()
+			}
+			c.Next()
+		default:
+			writeError(c, http.StatusServiceUnavailable, "gateway_overloaded", "gateway is busy")
+		}
+	}
+}
+
+func RegisterInferenceRoutes(router *gin.Engine, limit gin.HandlerFunc, service *auth.Service, inference *gateway.Service, limiter *quota.Limiter, budget budgetStore) {
 	api := inferenceAPI{service: inference, limiter: limiter, budget: budget, readTimeout: 10 * time.Second, streamLimits: streamLimits{first: 15 * time.Second, total: 120 * time.Second, write: 5 * time.Second}}
 	group := router.Group("/v1")
 	group.GET("/models", RequireKey(service, auth.ScopeModelsRead), api.list)
-	group.POST("/chat/completions", api.boundBodyRead, RequireKey(service, auth.ScopeChat), api.complete)
+	group.POST("/chat/completions", limit, api.boundBodyRead, RequireKey(service, auth.ScopeChat), api.complete)
 }
 
 type inferenceAPI struct {

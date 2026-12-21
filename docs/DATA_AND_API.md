@@ -39,6 +39,8 @@ Reserved 表示已冻结。可信 usage 在预留范围内转为 Settled 并退�
 - 错误使用 HTTP status 及 `{"error":{"message":"…","type":"…","code":"…"}}`，响应头返回请求 ID。错误不泄漏上游密钥或敏感配置。
 
 - 模拟余额不足或账户未开立返回 402 insufficient_budget。PG 异常或预算预留应答未知返回 503 billing_unavailable，预留未确认时不调用 Provider。若 SSE 已提交，结算失败发送脱敏 billing_unavailable 或中止连接，省略 DONE。
+- `AF_GATEWAY_MAX_INFLIGHT` 默认 64，限制单个网关进程内所有租户和模型共享的 `POST /v1/chat/completions` 并发数。鉴权前尝试获取名额，满载立即返回 `503 gateway_overloaded`，不排队、不扣租户配额或预算。名额保留到响应处理和清理结束，包括 SSE。健康检查、模型列表和管理接口不占用名额。各副本独立计数。
+- `agentflow_gateway_inflight` 记录占用的网关名额，`agentflow_chat_requests_total{outcome="gateway_overloaded"}` 统计拒绝次数。
 - 租户 RPM、TPM 或并发配额超限返回 `429 quota_exceeded`；Redis 异常、重复请求 ID 或预留结果未知返回 `503 quota_unavailable`，且不调用 Provider。所有候选实例不可用或均满载时立即返回 `503 model_unavailable`。实例容量在进程内跨租户共享。
 
 Mock 逻辑模型为 `mock`，启动时从 `AF_MOCK_TENANTS` 读取可访问租户 UUID 列表，缺省无授权，AF_WEB=1 时另为注册租户开放 Mock。模型列表与调用共用授权，未知或未授权模型均返回 404。上游模型名只在 Provider 请求中使用。
