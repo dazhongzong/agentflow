@@ -33,6 +33,12 @@ func GatewayLimit(maxInflight int, metrics *Metrics) gin.HandlerFunc {
 			}
 			c.Next()
 		default:
+			if c.Request.ProtoMajor == 1 && c.Request.ContentLength != 0 {
+				// Skip HTTP/1's pre-response drain and bound any final Body.Close
+				// read. The original body deadline remains if shortening fails.
+				c.Header("Connection", "close")
+				_ = http.NewResponseController(c.Writer).SetReadDeadline(time.Now())
+			}
 			writeError(c, http.StatusServiceUnavailable, "gateway_overloaded", "gateway is busy")
 		}
 	}
@@ -42,7 +48,7 @@ func RegisterInferenceRoutes(router *gin.Engine, limit gin.HandlerFunc, service 
 	api := inferenceAPI{service: inference, limiter: limiter, budget: budget, readTimeout: 10 * time.Second, streamLimits: streamLimits{first: 15 * time.Second, total: 120 * time.Second, write: 5 * time.Second}}
 	group := router.Group("/v1")
 	group.GET("/models", RequireKey(service, auth.ScopeModelsRead), api.list)
-	group.POST("/chat/completions", limit, api.boundBodyRead, RequireKey(service, auth.ScopeChat), api.complete)
+	group.POST("/chat/completions", api.boundBodyRead, limit, RequireKey(service, auth.ScopeChat), api.complete)
 }
 
 type inferenceAPI struct {

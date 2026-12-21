@@ -1,9 +1,11 @@
 package httpapi
 
 import (
+	"bufio"
 	"context"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -14,6 +16,7 @@ import (
 	"github.com/dazhongzong/agentflow/internal/auth"
 	"github.com/dazhongzong/agentflow/internal/gateway"
 	"github.com/dazhongzong/agentflow/internal/model"
+	"github.com/gin-gonic/gin"
 )
 
 type gatewayKeys struct {
@@ -105,5 +108,50 @@ func TestGatewayLimitBeforeAuthAndThroughStream(t *testing.T) {
 	read(request("POST", chat, ordinary, other), 200)
 	if !strings.Contains(read(request("GET", "/metrics", "", token), 200), "agentflow_gateway_inflight 0\n") {
 		t.Fatal("leaked gateway slot")
+	}
+}
+
+// Use a real HTTP/1 connection: a recorder never drains unread request bodies.
+func TestGatewayOverloadWithIncompleteBody(t *testing.T) {
+	r := NewRouter(slog.New(slog.NewTextHandler(io.Discard, nil)), &atomic.Bool{})
+	limit := GatewayLimit(1, nil)
+	RegisterInferenceRoutes(r, limit, auth.NewService(&gatewayKeys{}), nil, nil, nil)
+	entered, release := make(chan struct{}), make(chan struct{})
+	r.GET("/hold", limit, func(c *gin.Context) { close(entered); <-release })
+	server := httptest.NewServer(r)
+	defer server.Close()
+	defer close(release)
+	go r.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/hold", nil))
+	awaitSignal(t, entered)
+	for name, partial := range map[string]string{
+		"fixed":   "Content-Length: 100\r\n\r\n{",
+		"chunked": "Transfer-Encoding: chunked\r\n\r\n1\r\n{\r\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			conn, err := net.DialTimeout("tcp", server.Listener.Addr().String(), time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			if err := conn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := io.WriteString(conn, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"+partial); err != nil {
+				t.Fatal(err)
+			}
+			reader := bufio.NewReader(conn)
+			res, err := http.ReadResponse(reader, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer res.Body.Close()
+			data, err := io.ReadAll(res.Body)
+			if err != nil || res.StatusCode != 503 || !strings.Contains(string(data), "gateway_overloaded") {
+				t.Fatalf("status=%d body=%q err=%v", res.StatusCode, data, err)
+			}
+			if _, err := reader.ReadByte(); err != io.EOF {
+				t.Fatalf("expected connection close after rejection, got %v", err)
+			}
+		})
 	}
 }
