@@ -113,8 +113,18 @@ func TestDiagnosisReplay(t *testing.T) {
 				if allowed := evaluateReplay(fixture, in, now).Allowed; allowed != (tc.want == "shift") {
 					t.Fatalf("policy allowed=%t", allowed)
 				}
+				in.Rollback = true
+				if out := evaluateReplay(fixture, in, now); out.Allowed || out.Reason != "unsupported_operation" {
+					t.Fatalf("rollback: %s", out.Reason)
+				}
+				in.Rollback = false
+				if fixture.Target != d.Active {
+					if out := evaluateReplay(fixture, in, now); out.Reason != "version_conflict" {
+						t.Fatalf("version mismatch: %s", out.Reason)
+					}
+				}
 				in.Evidence = "previous"
-				if evaluateReplay(fixture, in, now).Allowed {
+				if out := evaluateReplay(fixture, in, now); out.Allowed || out.Reason != "stale_evidence" {
 					t.Fatal("superseded evidence accepted")
 				}
 			}
@@ -126,8 +136,17 @@ func TestDiagnosisReplay(t *testing.T) {
 }
 
 func evaluateReplay(f Reply, in Input, now time.Time) Reply {
-	if f.Diagnostics == nil || in.PoolID != f.PoolID || in.Base != f.Target || in.Evidence != f.Evidence.ID || in.Rollback || in.Recovery || in.A != 0 || in.B != 0 {
+	if f.Diagnostics == nil || in.PoolID != f.PoolID {
+		return Reply{Reason: "forbidden"}
+	}
+	if in.Rollback || in.Recovery || in.A != 0 || in.B != 0 {
+		return Reply{Reason: "unsupported_operation"}
+	}
+	if in.Evidence != f.Evidence.ID {
 		return Reply{Reason: "stale_evidence"}
+	}
+	if in.Base != f.Target || f.Route.Version != f.Target {
+		return Reply{Reason: "version_conflict"}
 	}
 	if len(f.Diagnostics.Recent) > 0 && f.Diagnostics.Recent[0].Result == "degraded" {
 		return Reply{Reason: "pending_review"}
