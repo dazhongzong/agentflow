@@ -325,7 +325,19 @@ func TestGovernance(t *testing.T) {
 			return service
 		}
 		name := "pool.mock"
+		t.Run("verified upstream regression", func(t *testing.T) { testErrorRollback(t, ctx, database.SQL, open("regression", 2), proposer, human) })
 		named := open(name, 2)
+		restart, err := routing.New([]routing.Endpoint{endpoint("node-1", 1), endpoint("node-0", 1)}, routing.Weighted, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = OpenPool(ctx, database.SQL, name, restart, false); err != nil {
+			t.Fatal(err)
+		}
+		restored := restart.Snapshot()
+		if restored.Version != 1 || weightsOf(restored)["node-0"] != 2 || weightsOf(restored)["node-1"] != 1 {
+			t.Fatal("v1 deployment weights replaced persisted schedule", restored)
+		}
 		other := open("other", 2)
 		_, token, err := EnrollPool(ctx, database.SQL, proposer.UserID, "propose", name)
 		if err != nil {

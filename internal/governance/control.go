@@ -252,6 +252,13 @@ func (s *Service) Do(ctx context.Context, token, action string, in Input) (reply
 						return blocked
 					}
 				}
+				if e.Windows[0].Errors > 0 || e.Windows[1].Errors > 0 {
+					var degraded bool
+					if tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM route_changes
+ WHERE pool_id=$1 AND applied=$2 AND verification->>'Result'='degraded')`, s.pool, base).Scan(&degraded) != nil || !degraded {
+						return blocked
+					}
+				}
 				return namedReason(r.Route, e, weights, now, true)
 			}
 		}

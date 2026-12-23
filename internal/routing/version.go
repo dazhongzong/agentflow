@@ -17,6 +17,7 @@ type schedule struct {
 func (p *Pool) pin() *schedule {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.initialized = true
 	p.current.refs++
 	return p.current
 }
@@ -30,7 +31,17 @@ func (p *Pool) unpin(s *schedule) {
 }
 
 func (p *Pool) Apply(version int64, weights map[string]int) error {
-	if p.strategy != Weighted || len(weights) != len(p.endpoints) {
+	return p.install(version, weights, false)
+}
+
+// Initialize restores the persisted schedule once, before the first request.
+// Apply remains strictly increasing, including when the database is at v1.
+func (p *Pool) Initialize(version int64, weights map[string]int) error {
+	return p.install(version, weights, true)
+}
+
+func (p *Pool) install(version int64, weights map[string]int, initial bool) error {
+	if version < 1 || p.strategy != Weighted || len(weights) != len(p.endpoints) {
 		return errors.New("invalid routing configuration")
 	}
 	next := &schedule{version: version, credits: make([]int64, len(weights))}
@@ -43,9 +54,10 @@ func (p *Pool) Apply(version int64, weights map[string]int) error {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if version <= p.current.version || p.previous != nil {
+	if initial && p.initialized || !initial && version <= p.current.version || p.previous != nil {
 		return errors.New("stale or draining configuration")
 	}
+	p.initialized = true
 	if p.current.refs > 0 {
 		p.previous = p.current
 	}

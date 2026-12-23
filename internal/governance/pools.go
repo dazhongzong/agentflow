@@ -79,7 +79,7 @@ func OpenPool(ctx context.Context, db *sql.DB, name string, p *routing.Pool, rea
 		return nil, err
 	}
 	s := &Service{DB: db, Pool: p, Recorder: Recorder{pool: name, members: weights, real: real}}
-	if err = s.Sync(ctx); err != nil {
+	if err = p.Initialize(version, weights); err != nil {
 		return nil, err
 	}
 	return s, nil
@@ -148,7 +148,12 @@ func namedReason(s routing.Snapshot, e Evidence, weights map[string]int, now tim
 		if w.QuotaDenied > 0 {
 			return "quota_denied"
 		}
-		if w.Errors != 0 || w.Requests == 0 || len(w.Instances) != len(prev) {
+		// A rollback may use routed provider failures after a verified regression.
+		// Admission failures, missing attribution and mixed errors remain disqualifying.
+		if w.Errors != 0 && (!rollback || w.ProviderErrors != w.Errors || w.AdmissionErrors != 0 || !completeSample(w, e, true)) {
+			return "invalid_window"
+		}
+		if w.Requests == 0 || len(w.Instances) != len(prev) {
 			return "invalid_window"
 		}
 		slowestReceiver, fastestDonor := -1, 202
