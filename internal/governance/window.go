@@ -31,10 +31,10 @@ func (h Histogram) P95() int {
 }
 
 type Stats struct {
-	Attempts, Primary, Success, Peak int
-	First                            Histogram
-	FirstP95MS                       int
-	HeldMS                           float64
+	Attempts, Primary, Success, Peak, ProviderErrors int
+	First                                            Histogram
+	FirstP95MS                                       int
+	HeldMS                                           float64
 }
 type Window struct {
 	QuotaDenied, AdmissionErrors, ProviderErrors int
@@ -107,6 +107,7 @@ func (r *Recorder) Record(trace routing.Trace, mode, outcome string, ttft, total
 	scale := time.Duration(r.latest.binMS())
 	w.Total.add(total / scale)
 	aID, bID := r.endpoints()
+	attributable := false
 	if outcome != "ok" {
 		w.Errors++
 		switch outcome {
@@ -116,6 +117,9 @@ func (r *Recorder) Record(trace routing.Trace, mode, outcome string, ttft, total
 			w.AdmissionErrors++
 		case "upstream_timeout", "upstream_error", "model_unavailable":
 			w.ProviderErrors++
+			// A terminal failure after multiple attempts cannot safely be
+			// attributed to the primary endpoint.
+			attributable = len(trace.Attempts) == 1 && trace.Version == r.latest.Version
 		}
 	}
 	if cleanupFailed || (trace.Version != 0 && trace.Version != r.latest.Version) || outcome == "quota_unavailable" || outcome == "billing_unavailable" || ledger > 100*time.Millisecond || admit > 50*time.Millisecond || write > 50*time.Millisecond {
@@ -140,6 +144,9 @@ func (r *Recorder) Record(trace routing.Trace, mode, outcome string, ttft, total
 			continue
 		}
 		s.Attempts++
+		if attributable && (a.Result == "failed" || a.Result == "timeout") {
+			s.ProviderErrors++
+		}
 		if i == 0 {
 			s.Primary++
 		}

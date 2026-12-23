@@ -471,6 +471,10 @@ func nextStep(reason string) string {
 		return "Check clock synchronization, then collect two new consecutive windows."
 	case "window_discontinuity", "evidence_expired", "invalid_window", "insufficient_samples":
 		return "Collect two new consecutive valid windows. Never replay requests with unknown outcomes."
+	case "rollback_to_failing_instance":
+		return "Do not roll back. The previous weights would maintain or increase traffic to an instance with upstream failures."
+	case "unattributed_provider_errors":
+		return "Do not roll back. Collect two windows with unambiguous upstream failure attribution."
 	case "insufficient_capacity":
 		return "Do not shift traffic. Check receiver headroom before collecting new evidence."
 	case "instance_unhealthy":

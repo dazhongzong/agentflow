@@ -14,8 +14,8 @@ import (
 )
 
 // Replay two complete windows. The candidate routes 500 requests to each
-// instance; 20 upstream failures per window occur on the increased share.
-func errorWindows(s *Service, failed int) {
+// instance; inject failures independently on each endpoint.
+func errorWindows(s *Service, failed0, failed1 int) {
 	snap := s.Pool.Snapshot()
 	start := time.Now().Add(-2 * time.Minute)
 	s.sample(start, snap)
@@ -30,7 +30,7 @@ func errorWindows(s *Service, failed int) {
 				id, wait = "node-1", time.Millisecond
 			}
 			result, outcome := "ok", "ok"
-			if i >= 1000-failed {
+			if i < failed0 || i >= 1000-failed1 {
 				result, outcome = "failed", "upstream_error"
 			}
 			tr := routing.Trace{Version: snap.Version, Attempts: []routing.Attempt{{Endpoint: id, Result: result, Held: wait, FirstWait: wait}}}
@@ -74,9 +74,9 @@ func testErrorRollback(t *testing.T, ctx context.Context, db *sql.DB, s *Service
 		}
 		return id
 	}
-	errorWindows(s, 0)
+	errorWindows(s, 0, 0)
 	id := publish(Input{Base: 1, Weights: map[string]int{"node-0": 1, "node-1": 1}, Evidence: s.read().ID, Nonce: rand.Text()})
-	errorWindows(s, 20)
+	errorWindows(s, 0, 20)
 	in := Input{Base: 2, Weights: map[string]int{"node-0": 2, "node-1": 1}, Evidence: s.read().ID, Nonce: rand.Text(), Rollback: true}
 	expect := func(reason string) {
 		t.Helper()
@@ -91,6 +91,21 @@ func testErrorRollback(t *testing.T, ctx context.Context, db *sql.DB, s *Service
 	if json.Unmarshal(report.Change.Verification, &verification) != nil || verification.Result != "degraded" {
 		t.Fatal("expected verified regression")
 	}
+	for _, failures := range [][2]int{{20, 0}, {10, 10}} {
+		errorWindows(s, failures[0], failures[1])
+		in.Evidence = s.read().ID
+		expect("rollback_to_failing_instance")
+		if _, err := s.Do(ctx, token, "submit_proposal", in); err == nil {
+			t.Fatal("accepted rollback onto failing receiver")
+		}
+	}
+	errorWindows(s, 0, 20)
+	in.Evidence = s.read().ID
+	expect("eligible")
+	donor := s.latest.Windows[1].Instances["node-1"]
+	donor.ProviderErrors--
+	expect("unattributed_provider_errors")
+	donor.ProviderErrors++
 	in.Evidence = "superseded"
 	expect("stale_evidence")
 	in.Evidence = s.read().ID

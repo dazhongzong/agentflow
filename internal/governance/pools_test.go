@@ -100,3 +100,24 @@ func TestNamedDiagnostics(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestProviderFailureAttribution(t *testing.T) {
+	now := time.Now()
+	snap := namedSnapshot(2, now)
+	r := Recorder{pool: "pool.mock", members: weightsOf(snap)}
+	r.sample(now, snap)
+	record := func(outcome string, attempts ...routing.Attempt) {
+		r.Record(routing.Trace{Version: snap.Version, Attempts: attempts}, "sse", outcome, 0, 0, 0, 0, 0, false)
+	}
+	a := routing.Attempt{Endpoint: "node-0", Result: "failed"}
+	b := routing.Attempt{Endpoint: "node-1", Result: "timeout"}
+	record("upstream_timeout", b)
+	record("upstream_error", a, b)
+	record("upstream_error", routing.Attempt{Endpoint: "node-0", Result: "canceled"})
+	record("model_unavailable")
+	record("quota_exceeded", a)
+	w := r.current
+	if w.ProviderErrors != 4 || w.Instances["node-0"].ProviderErrors != 0 || w.Instances["node-1"].ProviderErrors != 1 {
+		t.Fatalf("provider failures pool=%d node-0=%d node-1=%d", w.ProviderErrors, w.Instances["node-0"].ProviderErrors, w.Instances["node-1"].ProviderErrors)
+	}
+}
