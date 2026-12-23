@@ -349,6 +349,13 @@ func TestGovernance(t *testing.T) {
 			t.Fatal("grant crossed pools")
 		}
 		recordWindows(&named.Recorder, named.Pool.Snapshot(), time.Now())
+		summary, err := named.Do(ctx, token, "inspect_pool", Input{PoolID: name})
+		if err != nil || summary.Diagnostics == nil || len(summary.Diagnostics.Recent) != 1 || summary.Diagnostics.PoolID != name || summary.Diagnostics.Windows[0].Requests != 300 {
+			t.Fatal("pool summary", err)
+		}
+		if _, err = other.Do(ctx, token, "inspect_pool", Input{}); err == nil {
+			t.Fatal("cross pool inspection")
+		}
 		read := tools("compare_instances", Input{PoolID: name})
 		proposal := Input{PoolID: name, Base: 1, Weights: map[string]int{"node-0": 1, "node-1": 1}, Evidence: read.Evidence.ID, Nonce: rand.Text()}
 		if result := tools("evaluate_weights", proposal); !result.Allowed {
@@ -377,6 +384,10 @@ func TestGovernance(t *testing.T) {
 		stale, err := named.Do(ctx, token, "submit_proposal", proposal)
 		if err != nil {
 			t.Fatal(err)
+		}
+		history, err := named.Do(ctx, token, "inspect_pool", Input{PoolID: name})
+		if err != nil || len(history.Diagnostics.Recent) != 2 || history.Diagnostics.Recent[0].ChangeID != change.ID || history.Diagnostics.Recent[0].Version != 2 || history.Diagnostics.Recent[0].Weights["node-0"] != 1 {
+			t.Fatal("recent pool versions", err)
 		}
 		three := open(name, 3)
 		two := open(name, 2)

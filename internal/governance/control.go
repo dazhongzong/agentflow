@@ -48,6 +48,7 @@ type Change struct {
 	Verification                 json.RawMessage
 }
 type Reply struct {
+	Diagnostics        *Diagnostics       `json:",omitempty"`
 	EstimatedOccupancy map[string]float64 `json:",omitempty"`
 	PoolID             string             `json:",omitempty"`
 	Pools              []string           `json:",omitempty"`
@@ -277,6 +278,8 @@ func (s *Service) Do(ctx context.Context, token, action string, in Input) (reply
 	var change Change
 	var proposer string
 	switch action {
+	case "inspect_pool":
+		return inspect(ctx, tx, r, now)
 	case "get_route", "compare_instances":
 		return r, nil
 	case "evaluate_weights", "submit_proposal":
