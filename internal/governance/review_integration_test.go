@@ -199,7 +199,7 @@ func reviewWeb(t *testing.T, ctx context.Context, bin, addr, delegate string, s 
 			}
 			s.observe(time.Now(), snap, true)
 			current := s.read()
-			reason := freshnessReason(current, time.Now())
+			reason := freshnessReason(current, s.observationTime(time.Now()))
 			if current.ID != e.ID && reason == "" {
 				reason = "stale_evidence"
 			}

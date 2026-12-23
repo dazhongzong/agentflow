@@ -93,27 +93,7 @@ func TestGovernance(t *testing.T) {
 	host := httptest.NewServer(router)
 	defer host.Close()
 	addr := strings.TrimPrefix(host.URL, "http://")
-	cmd := exec.CommandContext(ctx, os.Getenv("AF_TEST_MCP"))
-	cmd.Env = []string{"AF_HTTP_ADDR=" + addr, "AF_DELEGATION=" + delegate}
-	client := mcp.NewClient(&mcp.Implementation{Name: "fixture", Version: "1"}, nil)
-	session, err := client.Connect(ctx, &mcp.CommandTransport{Command: cmd}, nil)
-	check(err)
-	defer session.Close()
-	tool := func(name string, in Input) Reply {
-		t.Helper()
-		res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: in})
-		check(err)
-		if res.IsError {
-			t.Fatalf("MCP %s denied", name)
-		}
-		content, ok := res.StructuredContent.(map[string]any)
-		if !ok {
-			t.Fatal("no structured output")
-		}
-		var out Reply
-		check(json.Unmarshal([]byte(content["JSON"].(string)), &out))
-		return out
-	}
+	tool := connectMCP(t, ctx, addr, delegate)
 	probe, stop := context.WithCancel(ctx)
 	defer stop()
 	go pool.Probe(probe)
@@ -318,5 +298,36 @@ func TestGovernance(t *testing.T) {
 	check(database.SQL.QueryRowContext(ctx, "SELECT count(*) FROM route_audit WHERE action='apply_failed' AND change_id=$1", pending.ID).Scan(&n))
 	if n != 1 {
 		t.Fatal("failure audit")
+	}
+}
+
+func connectMCP(t *testing.T, ctx context.Context, addr, delegate string) func(string, Input) Reply {
+	t.Helper()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	cmd := exec.CommandContext(ctx, os.Getenv("AF_TEST_MCP"))
+	cmd.Env = []string{"AF_HTTP_ADDR=" + addr, "AF_DELEGATION=" + delegate}
+	client := mcp.NewClient(&mcp.Implementation{Name: "fixture", Version: "1"}, nil)
+	session, err := client.Connect(ctx, &mcp.CommandTransport{Command: cmd}, nil)
+	check(err)
+	t.Cleanup(func() { session.Close() })
+	return func(name string, in Input) Reply {
+		t.Helper()
+		res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: in})
+		check(err)
+		if res.IsError {
+			t.Fatalf("MCP %s denied", name)
+		}
+		content, ok := res.StructuredContent.(map[string]any)
+		if !ok {
+			t.Fatal("no structured output")
+		}
+		var out Reply
+		check(json.Unmarshal([]byte(content["JSON"].(string)), &out))
+		return out
 	}
 }

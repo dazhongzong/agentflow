@@ -53,6 +53,8 @@ type Evidence struct {
 	Windows      [2]Window
 }
 type Recorder struct {
+	// Only the disposable Qwen integration harness installs this clock.
+	demoClock         func(time.Time) time.Time
 	qwenDemo          bool
 	mu                sync.Mutex
 	dropped           atomic.Bool
@@ -128,6 +130,13 @@ func (r *Recorder) Record(trace routing.Trace, mode, outcome string, ttft, total
 	}
 }
 
+func (r *Recorder) observationTime(now time.Time) time.Time {
+	if r.qwenDemo && r.demoClock != nil {
+		return r.demoClock(now)
+	}
+	return now
+}
+
 func (r *Recorder) sample(now time.Time, s routing.Snapshot) {
 	r.observe(now, s, false)
 }
@@ -137,6 +146,7 @@ func (r *Recorder) sample(now time.Time, s routing.Snapshot) {
 func (r *Recorder) observe(now time.Time, s routing.Snapshot, reviewing bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	now = r.observationTime(now)
 	gap := now.Sub(r.lastSample)
 	wallGap := now.Round(0).Sub(r.lastSample.Round(0))
 	r.lastSample = now

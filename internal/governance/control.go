@@ -194,7 +194,10 @@ func (s *Service) Do(ctx context.Context, token, action string, in Input) (reply
 	if tx.QueryRowContext(ctx, "SELECT max(version),clock_timestamp() FROM route_versions").Scan(&r.Target, &now) != nil || r.Target == 0 {
 		return Reply{}, Denied
 	}
-	if now.Before(s.watermark) || now.Sub(time.Now()).Abs() > 3*time.Second {
+	dbNow := now
+	if s.qwenDemo && s.demoClock != nil {
+		now = s.observationTime(time.Now())
+	} else if now.Before(s.watermark) || now.Sub(time.Now()).Abs() > 3*time.Second {
 		return Reply{}, Denied
 	}
 	s.watermark = now
@@ -340,7 +343,7 @@ func (s *Service) Do(ctx context.Context, token, action string, in Input) (reply
  FROM route_grants g JOIN operator_credentials o ON g.credential=o.id
  WHERE g.id IN ($1,$2) AND NOT g.revoked AND o.revoked_at IS NULL
  AND least(g.expires,o.expires_at)>clock_timestamp()`, who.ID, proposer, change.Expires).Scan(&authorized)
-		if err != nil || !authorized || !active || !now.Before(change.Expires) || change.Applied != 0 {
+		if err != nil || !authorized || !active || !dbNow.Before(change.Expires) || change.Applied != 0 {
 			return Reply{}, Denied
 		}
 		r.Route = s.Pool.Snapshot()

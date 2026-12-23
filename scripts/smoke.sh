@@ -95,7 +95,8 @@ if [[ "$mode" == agent-demo ]]; then
 fi
 if [[ "$mode" == qwen-pair ]]; then
     "$3" up
-    AF_TEST_QWEN_PAIR=1 go test -tags=integration -count=1 -timeout=200s -run "^TestQwenPair$" -v ./internal/governance
+    go build -o bin/agentflow-mcp ./cmd/mcp
+    AF_TEST_MCP="$(realpath bin/agentflow-mcp)" AF_TEST_QWEN_PAIR=1 go test -tags=integration -count=1 -timeout=200s -run "^TestQwenPair$" -v ./internal/governance
     exit 0
 fi
 if [[ "$mode" == qwen ]]; then

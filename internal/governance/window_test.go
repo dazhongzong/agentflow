@@ -203,3 +203,21 @@ func TestInterruptedEvidenceRecovery(t *testing.T) {
 		})
 	}
 }
+
+func TestDemoClockScope(t *testing.T) {
+	start := time.Unix(1700000000, 0)
+	r := Recorder{demoClock: func(raw time.Time) time.Time { return raw.Add(-10 * time.Second) }}
+	if !r.observationTime(start).Equal(start) {
+		t.Fatal("clock override outside Qwen demo")
+	}
+	r.qwenDemo = true
+	snap := routing.Snapshot{Version: 1}
+	r.sample(start.Add(10*time.Second), snap)
+	if !r.start.Equal(start) {
+		t.Fatal("demo did not normalize time")
+	}
+	r.sample(start.Add(15*time.Second), snap)
+	if !r.start.Equal(start.Add(5 * time.Second)) {
+		t.Fatal("real sampling gap ignored")
+	}
+}

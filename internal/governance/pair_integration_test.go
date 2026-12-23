@@ -117,6 +117,20 @@ func TestQwenPair(t *testing.T) {
 	defer stop()
 	go pool.Probe(probe)
 	s := Service{DB: d.SQL, Pool: pool, Recorder: Recorder{qwenDemo: true}}
+	if os.Getenv("WSL_DISTRO_NAME") != "" {
+		t.Log("WSL demo: using monotonic elapsed time for evidence; database expiry and Redis admission remain unchanged")
+		anchor := time.Now()
+		var lastOffset atomic.Int64
+		s.demoClock = func(raw time.Time) time.Time {
+			normalized := anchor.Add(raw.Sub(anchor))
+			offset := raw.Round(0).Sub(normalized.Round(0))
+			previous := time.Duration(lastOffset.Load())
+			if (offset-previous).Abs() > time.Second && lastOffset.CompareAndSwap(int64(previous), int64(offset)) {
+				t.Logf("WSL wall clock jump: delta=%s offset=%s", offset-previous, offset)
+			}
+			return normalized
+		}
+	}
 	check(s.Sync(ctx))
 	metrics := httpapi.NewMetrics(d.SQL)
 	metrics.OnQwen = func(trace routing.Trace, mode, outcome string, ttft, total, ledger, admit, write time.Duration, cleanupFailed bool) {
@@ -151,7 +165,8 @@ func TestQwenPair(t *testing.T) {
 		check(ctx.Err())
 		time.Sleep(time.Millisecond)
 	}
-	var spent, tokens int
+	var spent, tokens, settled, output int
+	resample := web || (bin == "" && s.demoClock != nil)
 	infer := func() bool {
 		t.Helper()
 		req, err := http.NewRequestWithContext(ctx, "POST", host.URL+"/v1/chat/completions", strings.NewReader(`{"model":"qwen3-0.6b","stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"Repeat exactly this word: Hello"}]}`))
@@ -164,7 +179,7 @@ func TestQwenPair(t *testing.T) {
 		if res.StatusCode != 200 {
 			var problem struct{ Error struct{ Code string } }
 			check(json.NewDecoder(res.Body).Decode(&problem))
-			if web && res.StatusCode == 503 && problem.Error.Code == "quota_unavailable" {
+			if resample && res.StatusCode == 503 && problem.Error.Code == "quota_unavailable" {
 				// This code is emitted only before budget reservation and dispatch.
 				t.Log("quota admission unavailable; discarding this measurement")
 				return false
@@ -205,6 +220,8 @@ func TestQwenPair(t *testing.T) {
 		if !valid {
 			t.Fatal("request ledger mismatch")
 		}
+		settled++
+		output += usage.CompletionTokens
 		tokens += usage.TotalTokens
 		spent += cost
 		return true
@@ -232,6 +249,7 @@ func TestQwenPair(t *testing.T) {
 		s.sample(time.Now(), snap)
 		for range 2 {
 			start := time.Now()
+			initialOutput := output
 			for i := range 6 {
 				if i != 0 {
 					sample()
@@ -241,7 +259,7 @@ func TestQwenPair(t *testing.T) {
 				}
 				next := start.Add(time.Duration(i+1) * 2 * time.Second)
 				if time.Until(next) <= 0 {
-					if web {
+					if resample {
 						t.Log("discarding late settled sample")
 						return Evidence{}
 					}
@@ -253,29 +271,30 @@ func TestQwenPair(t *testing.T) {
 			e := s.read()
 			w := e.Windows[1]
 			if w.End.IsZero() {
-				t.Logf("missing window: v%d elapsed=%s reason=%s", version, time.Since(start), freshnessReason(e, time.Now()))
-				if web {
+				t.Logf("missing window: v%d elapsed=%s reason=%s", version, time.Since(start), freshnessReason(e, s.observationTime(time.Now())))
+				if resample {
 					return Evidence{}
 				}
 				t.Fatal("no completed measurement window")
 			}
 			t.Logf("v%d A:B=%d:%d upstream P95 bins(ms)=%d:%d TTFT mean=%.2fms occupied=%.1f%%/%.1f%% invalid=%t", version, w.A.Primary, w.B.Primary, w.A.FirstP95MS, w.B.FirstP95MS, w.TTFTMS/6, w.A.HeldMS/120, w.B.HeldMS/120, w.Invalid)
-			if web && (w.Invalid || w.Requests != 6 || w.TTFTCount != 6) {
+			t.Logf("v%d requests=%d errors=%d output_tokens=%d output_tokens_per_second=%.2f", version, w.Requests, w.Errors, output-initialOutput, float64(output-initialOutput)/time.Since(start).Seconds())
+			if resample && (w.Invalid || w.Requests != 6 || w.TTFTCount != 6) {
 				return Evidence{}
 			}
 			if w.Invalid || (first >= 0 && (w.A.Primary != first || w.B.Primary != 6-first)) {
 				t.Fatalf("invalid window: elapsed=%s requests=%d errors=%d ttftCount=%d", w.End.Sub(start), w.Requests, w.Errors, w.TTFTCount)
 			}
 		}
-		if web {
+		if resample {
 			e := s.read()
-			if e.Version != version || !fresh(e, time.Now()) {
+			if e.Version != version || !fresh(e, s.observationTime(time.Now())) {
 				return Evidence{}
 			}
 			return e
 		}
 		e := call(delegate, "compare_instances", Input{}).Evidence
-		if !fresh(e, time.Now()) || e.Version != version {
+		if !fresh(e, s.observationTime(time.Now())) || e.Version != version {
 			t.Fatal("invalid evidence")
 		}
 		return e
@@ -288,12 +307,39 @@ func TestQwenPair(t *testing.T) {
 		reviewPair(t, ctx, bin, addr, delegate, human.Credential, &s, measure)
 		return
 	}
+	tool := connectMCP(t, ctx, addr, delegate)
+	collect := func(version int64, first int) Evidence {
+		for attempt := 1; attempt <= 3; attempt++ {
+			e := measure(version, first)
+			if e.ID != "" {
+				remote := tool("compare_instances", Input{})
+				if remote.Target != version || remote.Route.Version != version || remote.Evidence.ID != e.ID || !fresh(remote.Evidence, s.observationTime(time.Now())) {
+					t.Fatal("MCP evidence mismatch")
+				}
+				return remote.Evidence
+			}
+			if !resample || attempt == 3 {
+				t.Fatal("no valid pair of windows")
+			}
+			t.Logf("discarding v%d measurement %d; collecting two new windows after cooldown", version, attempt)
+			s.mu.Lock()
+			s.start = time.Time{}
+			s.latest = Evidence{}
+			s.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			case <-time.After(6 * time.Second):
+			}
+		}
+		panic("unreachable")
+	}
 	publish := func(e Evidence, weight int, rollback bool) Input {
 		in := Input{Base: e.Version, A: weight, B: 1, Evidence: e.ID, Nonce: rand.Text(), Rollback: rollback}
-		if r := call(delegate, "evaluate_weights", in); !r.Allowed {
+		if r := tool("evaluate_weights", in); !r.Allowed {
 			t.Fatal(r.Reason)
 		}
-		id := Input{ID: call(delegate, "submit_proposal", in).Change.ID}
+		id := Input{ID: tool("submit_proposal", in).Change.ID}
 		if _, err := Call(ctx, addr, delegate, "approve", id); err == nil {
 			t.Fatal("delegation approved its own proposal")
 		}
@@ -303,23 +349,32 @@ func TestQwenPair(t *testing.T) {
 		t.Logf("change=%s target=v%d rollback=%t", id.ID, result.Target, rollback)
 		return id
 	}
-	baseline := measure(1, 4)
+	baseline := collect(1, 4)
 	change := publish(baseline, 1, false)
-	candidate := measure(2, 3)
+	candidate := collect(2, 3)
 	report := call(human.Credential, "verify", change)
 	var verdict struct{ Result string }
 	check(json.Unmarshal(report.Change.Verification, &verdict))
-	t.Log("verification", verdict.Result)
+	readback := tool("get_change", change)
+	var confirmed struct {
+		Result string
+		After  Evidence
+	}
+	check(json.Unmarshal(readback.Change.Verification, &confirmed))
+	if confirmed.Result != verdict.Result || confirmed.After.ID != candidate.ID || readback.Change.Applied != 2 {
+		t.Fatal("MCP verification mismatch")
+	}
+	t.Log("MCP verification", verdict.Result)
 	publish(candidate, 2, true)
-	restored := measure(3, 4)
+	restored := collect(3, 4)
 	mean := func(e Evidence) float64 { return (e.Windows[0].TTFTMS + e.Windows[1].TTFTMS) / 12 }
 	t.Logf("gateway mean TTFT(ms) baseline=%.2f adjusted=%.2f restored=%.2f", mean(baseline), mean(candidate), mean(restored))
 	var valid bool
 	check(d.SQL.QueryRowContext(ctx, `SELECT held=0 AND spent=$2 AND available=initial-spent
- AND (SELECT count(*) FROM requests WHERE tenant_id=$1)=36
+ AND (SELECT count(*) FROM requests WHERE tenant_id=$1)=$3
  AND (SELECT count(*) FROM route_audit WHERE action='apply')=2
  AND (SELECT count(*) FROM route_audit WHERE action='approve')=2
- AND (SELECT count(*) FROM route_audit WHERE action='verify')=1 FROM accounts WHERE tenant_id=$1`, tenant, spent).Scan(&valid))
+ AND (SELECT count(*) FROM route_audit WHERE action='verify')=1 FROM accounts WHERE tenant_id=$1`, tenant, spent, settled).Scan(&valid))
 	prefix := "af:quota:{" + tenant + "}:"
 	counters, err := cache.Redis.HGetAll(ctx, prefix+"windows").Result()
 	check(err)
@@ -335,7 +390,7 @@ func TestQwenPair(t *testing.T) {
 	}
 	n, err := cache.Redis.ZCard(ctx, prefix+"inflight").Result()
 	check(err)
-	if !valid || n != 0 || rpm != 36 || tpm != tokens {
+	if !valid || n != 0 || settled < 36 || rpm != settled || tpm != tokens {
 		t.Fatal("audit, account or quota mismatch")
 	}
 	t.Logf("settled=%d tokens=%d spent=%d held=0 inflight=0", rpm, tokens, spent)
