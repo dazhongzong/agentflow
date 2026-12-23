@@ -35,7 +35,7 @@ func TestTools(t *testing.T) {
 	}
 	defer cs.Close()
 	tools, err := cs.ListTools(ctx, nil)
-	if err != nil || len(tools.Tools) != 5 {
+	if err != nil || len(tools.Tools) != 6 {
 		t.Fatal("wrong tool surface")
 	}
 	for _, tool := range tools.Tools {

@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -20,6 +21,10 @@ import (
 const path = "/api/v1/admin/routes/"
 
 func (s *Service) Register(r *gin.Engine) {
+	RegisterPools(r, map[string]*Service{s.poolID(): s})
+}
+
+func RegisterPools(r *gin.Engine, pools map[string]*Service) {
 	limiter := rate.NewLimiter(8, 12)
 	slots := make(chan struct{}, 3)
 	r.POST(path+":action", func(c *gin.Context) {
@@ -55,7 +60,40 @@ func (s *Service) Register(r *gin.Engine) {
 		}
 		ctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
 		defer cancel()
-		out, err := s.Do(ctx, values[0][7:], c.Param("action"), in)
+		token := values[0][7:]
+		action := c.Param("action")
+		if action == "list_pools" {
+			var names []string
+			for id, svc := range pools {
+				tx, err := svc.DB.BeginTx(ctx, nil)
+				if err != nil {
+					c.Status(403)
+					return
+				}
+				_, err = identify(ctx, tx, token, id)
+				tx.Rollback()
+				if err == nil {
+					names = append(names, id)
+				}
+			}
+			if len(names) == 0 {
+				c.Status(403)
+				return
+			}
+			sort.Strings(names)
+			c.JSON(200, Reply{Pools: names})
+			return
+		}
+		id := in.PoolID
+		if id == "" {
+			id = "mock"
+		}
+		s := pools[id]
+		if s == nil {
+			c.Status(403)
+			return
+		}
+		out, err := s.Do(ctx, token, action, in)
 		if err != nil {
 			c.Status(403)
 			return

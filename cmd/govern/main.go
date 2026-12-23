@@ -40,9 +40,13 @@ func run(args []string) error {
 		switch {
 		case action == "init" && len(args) == 1:
 			_, err = pool.ExecContext(ctx, "INSERT INTO route_versions(version,a,b) VALUES(1,2,1) ON CONFLICT DO NOTHING")
-		case action == "grant" && len(args) == 3:
+		case action == "grant" && (len(args) == 3 || len(args) == 4):
 			var id, token string
-			id, token, err = governance.Enroll(ctx, pool, args[1], args[2])
+			name := "mock"
+			if len(args) == 4 {
+				name = args[3]
+			}
+			id, token, err = governance.EnrollPool(ctx, pool, args[1], args[2], name)
 			if err == nil {
 				fmt.Println(id, token)
 			}
@@ -52,7 +56,7 @@ func run(args []string) error {
 			return governance.Denied
 		}
 		return err
-	case "get_route", "compare_instances", "evaluate_weights", "submit_proposal":
+	case "list_pools", "get_route", "compare_instances", "evaluate_weights", "submit_proposal":
 		if len(args) != 1 {
 			return governance.Denied
 		}
@@ -64,6 +68,9 @@ func run(args []string) error {
 				return governance.Denied
 			}
 		}
+		if in.PoolID == "" {
+			in.PoolID = os.Getenv("AF_POOL_ID")
+		}
 		r, err := governance.Call(ctx, os.Getenv("AF_HTTP_ADDR"), os.Getenv("AF_DELEGATION"), action, in)
 		if err != nil {
 			return err
@@ -73,7 +80,7 @@ func run(args []string) error {
 		if len(args) != 2 {
 			return governance.Denied
 		}
-		in := governance.Input{ID: args[1]}
+		in := governance.Input{ID: args[1], PoolID: os.Getenv("AF_POOL_ID")}
 		call := func(name string) (governance.Reply, error) {
 			return governance.Call(ctx, os.Getenv("AF_HTTP_ADDR"), os.Getenv("AF_OPERATOR"), name, in)
 		}
@@ -82,10 +89,23 @@ func run(args []string) error {
 			return governance.Denied
 		}
 		c := r.Change
-		fmt.Printf("shared route pool, all tenants. current %+v, change %s base %d -> a=%d b=%d rollback=%t recovery=%t expiry=%s\n", r.Route, c.ID, c.Base, c.A, c.B, c.Rollback, c.Recovery, c.Expires)
+		fmt.Printf("pool=%s shared by all tenants. current %+v, change %s base %d rollback=%t recovery=%t expiry=%s\n", c.PoolID, r.Route, c.ID, c.Base, c.Rollback, c.Recovery, c.Expires)
+		if c.Weights != nil {
+			fmt.Printf("candidate weights=%v shares=%v estimated occupancy=%v\n", c.Weights, r.Shares, r.EstimatedOccupancy)
+		} else {
+			fmt.Printf("candidate a=%d b=%d\n", c.A, c.B)
+		}
 		if action != "get_change" {
 			fmt.Printf("proposer grant %s, target v%d, evidence %s (latest %s)\n", c.ProposerGrant, r.Target, c.Evidence.ID, r.Evidence.ID)
 			for _, w := range c.Evidence.Windows {
+				if w.Instances != nil {
+					for _, instance := range r.Route.Instances {
+						if st := w.Instances[instance.ID]; st != nil {
+							fmt.Printf("end %s instance %s SSE %d first P95 %d ms peak %d window errors %d invalid %t\n", w.End, instance.ID, st.Success, st.FirstP95MS, st.Peak, w.Errors, w.Invalid)
+						}
+					}
+					continue
+				}
 				fmt.Printf("end %s, successful SSE %d/%d, first upstream P95 %d/%d ms, peak slots %d/%d, errors %d, invalid %t\n", w.End, w.A.Success, w.B.Success, w.A.FirstP95MS, w.B.FirstP95MS, w.A.Peak, w.B.Peak, w.Errors, w.Invalid)
 			}
 			if c.Evidence.QwenDemo {

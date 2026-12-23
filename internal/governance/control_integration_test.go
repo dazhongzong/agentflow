@@ -93,27 +93,7 @@ func TestGovernance(t *testing.T) {
 	host := httptest.NewServer(router)
 	defer host.Close()
 	addr := strings.TrimPrefix(host.URL, "http://")
-	cmd := exec.CommandContext(ctx, os.Getenv("AF_TEST_MCP"))
-	cmd.Env = []string{"AF_HTTP_ADDR=" + addr, "AF_DELEGATION=" + delegate}
-	client := mcp.NewClient(&mcp.Implementation{Name: "fixture", Version: "1"}, nil)
-	session, err := client.Connect(ctx, &mcp.CommandTransport{Command: cmd}, nil)
-	check(err)
-	defer session.Close()
-	tool := func(name string, in Input) Reply {
-		t.Helper()
-		res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: in})
-		check(err)
-		if res.IsError {
-			t.Fatalf("MCP %s denied", name)
-		}
-		content, ok := res.StructuredContent.(map[string]any)
-		if !ok {
-			t.Fatal("no structured output")
-		}
-		var out Reply
-		check(json.Unmarshal([]byte(content["JSON"].(string)), &out))
-		return out
-	}
+	tool := connectMCP(t, ctx, addr, delegate)
 	probe, stop := context.WithCancel(ctx)
 	defer stop()
 	go pool.Probe(probe)
@@ -209,6 +189,20 @@ func TestGovernance(t *testing.T) {
 	replay(1, false)
 	in := Input{Base: 1, A: 1, B: 1, Evidence: tool("compare_instances", Input{}).Evidence.ID, Nonce: rand.Text()}
 	deny(grant(user(), "read"), "submit_proposal", in)
+	deny("invalid", "evaluate_weights", in)
+	for _, tc := range []struct {
+		base       int64
+		id, reason string
+	}{
+		{0, in.Evidence, "version_conflict"}, {1, "superseded", "stale_evidence"},
+	} {
+		bad := in
+		bad.Base, bad.Evidence = tc.base, tc.id
+		if out := tool("evaluate_weights", bad); out.Allowed || out.Reason != tc.reason || out.NextStep == "" {
+			t.Fatalf("evaluation: %v %q %q", out.Allowed, out.Reason, out.NextStep)
+		}
+		deny(delegate, "submit_proposal", bad)
+	}
 	if !tool("evaluate_weights", in).Allowed {
 		t.Fatal("evaluation")
 	}
@@ -297,6 +291,114 @@ func TestGovernance(t *testing.T) {
 	if call(human.Credential, "approve", pending).Change.ProposerGrant == "" {
 		t.Fatal("missing grant")
 	}
+	t.Run("pool isolation and membership", func(t *testing.T) {
+		open := func(name string, n int) *Service {
+			var items []routing.Endpoint
+			for _, x := range namedSnapshot(n, time.Now()).Instances {
+				items = append(items, endpoint(x.ID, x.Weight))
+			}
+			p, err := routing.New(items, routing.Weighted, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			service, err := OpenPool(ctx, database.SQL, name, p, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			probe, stop := context.WithCancel(ctx)
+			t.Cleanup(stop)
+			go p.Probe(probe)
+			deadline := time.Now().Add(3 * time.Second)
+			for {
+				ready := true
+				for _, x := range p.Snapshot().Instances {
+					ready = ready && !x.LastProbe.IsZero()
+				}
+				if ready {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("probe timeout")
+				}
+				time.Sleep(time.Millisecond)
+			}
+			return service
+		}
+		name := "pool.mock"
+		t.Run("verified upstream regression", func(t *testing.T) { testErrorRollback(t, ctx, database.SQL, open("regression", 2), proposer, human) })
+		named := open(name, 2)
+		restart, err := routing.New([]routing.Endpoint{endpoint("node-1", 1), endpoint("node-0", 1)}, routing.Weighted, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = OpenPool(ctx, database.SQL, name, restart, false); err != nil {
+			t.Fatal(err)
+		}
+		restored := restart.Snapshot()
+		if restored.Version != 1 || weightsOf(restored)["node-0"] != 2 || weightsOf(restored)["node-1"] != 1 {
+			t.Fatal("v1 deployment weights replaced persisted schedule", restored)
+		}
+		other := open("other", 2)
+		_, token, err := EnrollPool(ctx, database.SQL, proposer.UserID, "propose", name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err = EnrollPool(ctx, database.SQL, human.UserID, "approve", name); err != nil {
+			t.Fatal(err)
+		}
+		g := gin.New()
+		RegisterPools(g, map[string]*Service{name: named, "other": other})
+		h := httptest.NewServer(g)
+		defer h.Close()
+		tools := connectMCP(t, ctx, strings.TrimPrefix(h.URL, "http://"), token)
+		if out := tools("list_pools", Input{}); len(out.Pools) != 1 || out.Pools[0] != name {
+			t.Fatal(out.Pools)
+		}
+		if _, err = named.Do(ctx, delegate, "get_route", Input{}); err == nil {
+			t.Fatal("old grant crossed pools")
+		}
+		if _, err = other.Do(ctx, token, "get_route", Input{}); err == nil {
+			t.Fatal("grant crossed pools")
+		}
+		recordWindows(&named.Recorder, named.Pool.Snapshot(), time.Now())
+		read := tools("compare_instances", Input{PoolID: name})
+		proposal := Input{PoolID: name, Base: 1, Weights: map[string]int{"node-0": 1, "node-1": 1}, Evidence: read.Evidence.ID, Nonce: rand.Text()}
+		if result := tools("evaluate_weights", proposal); !result.Allowed {
+			t.Fatal(result.Reason)
+		}
+		change := tools("submit_proposal", proposal).Change
+		request := Input{ID: change.ID, PoolID: name}
+		if _, err = named.Do(ctx, human.Credential, "approve", request); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = named.Do(ctx, human.Credential, "apply", request); err != nil {
+			t.Fatal(err)
+		}
+		if err = named.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if named.Pool.Snapshot().Version != 2 || other.Pool.Snapshot().Version != 1 {
+			t.Fatal("version isolation")
+		}
+		recordWindows(&named.Recorder, named.Pool.Snapshot(), time.Now())
+		proposal.Base = 2
+		proposal.Nonce = rand.Text()
+		proposal.Evidence = named.read().ID
+		proposal.Rollback = true
+		proposal.Weights["node-0"] = 2
+		stale, err := named.Do(ctx, token, "submit_proposal", proposal)
+		if err != nil {
+			t.Fatal(err)
+		}
+		three := open(name, 3)
+		two := open(name, 2)
+		if three.Pool.Snapshot().Version != 3 || two.Pool.Snapshot().Version != 4 || two.read().ID != "" {
+			t.Fatal("membership epoch")
+		}
+		if _, err = two.Do(ctx, human.Credential, "approve", Input{ID: stale.Change.ID, PoolID: name}); err == nil {
+			t.Fatal("stale approval")
+		}
+	})
 	check(svc.RevokeOperator(ctx, proposer.TenantID, proposer.UserID))
 	deny(human.Credential, "apply", pending)
 	deny(delegate, "get_route", Input{})
@@ -304,5 +406,36 @@ func TestGovernance(t *testing.T) {
 	check(database.SQL.QueryRowContext(ctx, "SELECT count(*) FROM route_audit WHERE action='apply_failed' AND change_id=$1", pending.ID).Scan(&n))
 	if n != 1 {
 		t.Fatal("failure audit")
+	}
+}
+
+func connectMCP(t *testing.T, ctx context.Context, addr, delegate string) func(string, Input) Reply {
+	t.Helper()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	cmd := exec.CommandContext(ctx, os.Getenv("AF_TEST_MCP"))
+	cmd.Env = []string{"AF_HTTP_ADDR=" + addr, "AF_DELEGATION=" + delegate}
+	client := mcp.NewClient(&mcp.Implementation{Name: "fixture", Version: "1"}, nil)
+	session, err := client.Connect(ctx, &mcp.CommandTransport{Command: cmd}, nil)
+	check(err)
+	t.Cleanup(func() { session.Close() })
+	return func(name string, in Input) Reply {
+		t.Helper()
+		res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: in})
+		check(err)
+		if res.IsError {
+			t.Fatalf("MCP %s denied", name)
+		}
+		content, ok := res.StructuredContent.(map[string]any)
+		if !ok {
+			t.Fatal("no structured output")
+		}
+		var out Reply
+		check(json.Unmarshal([]byte(content["JSON"].(string)), &out))
+		return out
 	}
 }

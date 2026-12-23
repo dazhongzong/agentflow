@@ -9,7 +9,10 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"regexp"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -49,6 +52,27 @@ func (d redisDiagnostics) Printf(ctx context.Context, _ string, _ ...any) {
 	d.logger.DebugContext(ctx, "redis driver diagnostic")
 }
 
+type member struct {
+	id     string
+	weight int
+}
+
+func configuredMembers(raw string) ([]member, error) {
+	var out []member
+	seen := map[string]bool{}
+	valid := regexp.MustCompile("^[a-z0-9][a-z0-9._-]{0,47}$")
+	for _, entry := range strings.Split(raw, ",") {
+		id, value, _ := strings.Cut(entry, "=")
+		weight, err := strconv.Atoi(value)
+		if err != nil || weight < 1 || weight > 1000 || len(out) >= 16 || !valid.MatchString(id) || seen[id] {
+			return nil, errors.New("invalid pool members")
+		}
+		seen[id] = true
+		out = append(out, member{id, weight})
+	}
+	return out, nil
+}
+
 func run(logger *slog.Logger) (err error) {
 	cfg, err := config.Load()
 	if err != nil {
@@ -71,16 +95,29 @@ func run(logger *slog.Logger) (err error) {
 	}
 	mock := model.Mock{}
 	probeMock := func(ctx context.Context) error { return ctx.Err() }
-	endpoints, err := routing.New([]routing.Endpoint{
+	multi := os.Getenv("AF_GOVERNANCE") == "pools"
+	mockEndpoints := []routing.Endpoint{
 		{ID: "mock-a", Weight: 2, Capacity: cfg.Traffic.MockEndpointCapacity, Provider: mock, Probe: probeMock},
 		{ID: "mock-b", Weight: 1, Capacity: cfg.Traffic.MockEndpointCapacity, Provider: mock, Probe: probeMock},
-	}, strategy, logger)
+	}
+	if multi && os.Getenv("AF_MOCK_MEMBERS") != "" {
+		specs, err := configuredMembers(os.Getenv("AF_MOCK_MEMBERS"))
+		if err != nil {
+			return err
+		}
+		mockEndpoints = nil
+		for _, m := range specs {
+			mockEndpoints = append(mockEndpoints, routing.Endpoint{ID: m.id, Weight: m.weight, Capacity: cfg.Traffic.MockEndpointCapacity, Provider: mock, Probe: probeMock})
+		}
+	}
+	endpoints, err := routing.New(mockEndpoints, strategy, logger)
 	if err != nil {
 		return fmt.Errorf("initialize Mock routing: %w", err)
 	}
 	bindings := map[string]model.Binding{model.MockID: {Upstream: "mock-local", Provider: endpoints}}
 	signals, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	pools := map[string]*routing.Pool{model.MockID: endpoints}
 	var probes []httpapi.Probe
 	for _, spec := range []struct{ id, prefix string }{{model.QwenID, "AF_QWEN"}, {model.Qwen17ID, "AF_QWEN17"}, {model.Qwen4ID, "AF_QWEN4"}} {
 		tenants := os.Getenv(spec.prefix + "_TENANTS")
@@ -95,7 +132,32 @@ func run(logger *slog.Logger) (err error) {
 			p.UseCUDA()
 		}
 		binding := model.Binding{Upstream: spec.id, Provider: p}
-		if os.Getenv("AF_QWEN_RESIDENT") == "1" {
+		if multi {
+			raw := os.Getenv(spec.prefix + "_MEMBERS")
+			if raw == "" {
+				raw = spec.id + "-1=1"
+			}
+			specs, err := configuredMembers(raw)
+			if err != nil {
+				return err
+			}
+			var workers []routing.Endpoint
+			for _, m := range specs {
+				w, err := p.Manage(signals, spec.id, logger)
+				if err != nil {
+					return fmt.Errorf("start %s/%s: %w", spec.id, m.id, err)
+				}
+				defer w.Close()
+				probes = append(probes, httpapi.Probe{Timeout: time.Second, Pinger: w})
+				workers = append(workers, routing.Endpoint{ID: m.id, Weight: m.weight, Capacity: 1, Provider: w, Probe: w.PingContext})
+			}
+			pool, err := routing.New(workers, routing.Weighted, logger)
+			if err != nil {
+				return err
+			}
+			pools[spec.id] = pool
+			binding.Provider = pool
+		} else if os.Getenv("AF_QWEN_RESIDENT") == "1" {
 			w, err := p.Manage(signals, spec.id, logger)
 			if err != nil {
 				return fmt.Errorf("start %s: %w", spec.id, err)
@@ -157,6 +219,31 @@ func run(logger *slog.Logger) (err error) {
 	}
 	switch os.Getenv("AF_GOVERNANCE") {
 	case "":
+	case "pools":
+		controls := map[string]*governance.Service{}
+		metrics.ByModel = make(map[string]httpapi.RecordFunc)
+		worker, stopWorker := context.WithCancel(signals)
+		var wg sync.WaitGroup
+		defer func() { stopWorker(); wg.Wait() }()
+		for id, p := range pools {
+			name := id
+			if id == model.MockID {
+				name = "pool.mock"
+			}
+			ctx, cancel := context.WithTimeout(signals, 3*time.Second)
+			control, err := governance.OpenPool(ctx, database.SQL, name, p, model.IsQwen(id))
+			cancel()
+			if err != nil {
+				return errors.Join(err, listener.Close())
+			}
+			controls[name] = control
+			metrics.ByModel[id] = control.Record
+			wg.Go(func() { control.Run(worker) })
+			if id != model.MockID {
+				wg.Go(func() { p.Probe(worker) })
+			}
+		}
+		governance.RegisterPools(router, controls)
 	case "single-mock":
 		pool, openErr := db.OpenPool(cfg.Database)
 		if openErr != nil {

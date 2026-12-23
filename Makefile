@@ -53,7 +53,7 @@ agent-demo: build build-migrate
 	bash scripts/smoke.sh agent-demo "./$(API_BINARY)" "./$(MIGRATE_BINARY)"
 
 qwen-pair: build build-migrate
-	timeout --kill-after=40s 260s bash scripts/smoke.sh qwen-pair "./$(API_BINARY)" "./$(MIGRATE_BINARY)"
+	timeout --kill-after=40s 310s bash scripts/smoke.sh qwen-pair "./$(API_BINARY)" "./$(MIGRATE_BINARY)"
 
 qwen: build build-migrate
 	timeout --kill-after=40s 180s bash scripts/smoke.sh qwen "./$(API_BINARY)" "./$(MIGRATE_BINARY)"
