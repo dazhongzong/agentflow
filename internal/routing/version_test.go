@@ -113,3 +113,24 @@ func TestHalfOpenBeforeAndDuringTrial(t *testing.T) {
 		t.Fatal(x)
 	}
 }
+
+func TestInitializeOnlyBeforeServing(t *testing.T) {
+	weights := map[string]int{"a": 2, "b": 1}
+	for _, served := range []bool{false, true} {
+		p := pool(t, Weighted, endpoint("a", 1, 1), endpoint("b", 1, 1))
+		if served {
+			p.unpin(p.pin())
+		} else if err := p.Initialize(1, weights); err != nil {
+			t.Fatal(err)
+		}
+		if p.Initialize(1, weights) == nil || p.Apply(1, weights) == nil {
+			t.Fatal("same-version rewrite")
+		}
+		if err := p.Apply(2, weights); err != nil {
+			t.Fatal(err)
+		}
+		if p.Initialize(1, weights) == nil {
+			t.Fatal("version rollback")
+		}
+	}
+}

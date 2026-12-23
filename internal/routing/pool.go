@@ -40,6 +40,7 @@ type Pool struct {
 	mu                sync.Mutex
 	states            []endpointState
 	current, previous *schedule
+	initialized       bool // sealed by restore, first request or first publication
 }
 
 type endpointState struct {
@@ -96,6 +97,7 @@ func (p *Pool) selectLease(now time.Time, exclude int, v *schedule) *lease {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	p.initialized = true
 	if v == nil {
 		v = p.current
 	}
