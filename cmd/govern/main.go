@@ -56,7 +56,7 @@ func run(args []string) error {
 			return governance.Denied
 		}
 		return err
-	case "list_pools", "get_route", "compare_instances", "evaluate_weights", "submit_proposal":
+	case "inspect_pool", "list_pools", "get_route", "compare_instances", "evaluate_weights", "submit_proposal":
 		if len(args) != 1 {
 			return governance.Denied
 		}
@@ -74,6 +74,9 @@ func run(args []string) error {
 		r, err := governance.Call(ctx, os.Getenv("AF_HTTP_ADDR"), os.Getenv("AF_DELEGATION"), action, in)
 		if err != nil {
 			return err
+		}
+		if action == "inspect_pool" {
+			return json.NewEncoder(os.Stdout).Encode(r.Diagnostics)
 		}
 		return json.NewEncoder(os.Stdout).Encode(r)
 	case "get_change", "approve", "reject", "apply", "verify":

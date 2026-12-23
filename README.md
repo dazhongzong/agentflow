@@ -217,6 +217,16 @@ WSL2、CPU、Qwen3-0.6B，固定请求间隔 2 秒，慢端注入 750 ms。测�
 
 输出吞吐按整个采样窗口计算。基线和回滚阶段各有一次准入 503，另有一笔账本耗时 164 ms 导致窗口无效。被丢弃的 15 笔已结算推理计入总数，合计 51 笔、1326 token、模拟花费 5100，冻结和在途均为零。
 
+### Agent 故障诊断评测
+
+用 `go test -count=1 -run TestDiagnosisReplay ./internal/governance` 回放七种场景。CI 不需要外部凭证。真实客户端评测另行运行，使用已登录的 Codex CLI 及其模型额度。
+
+```bash
+AF_EVAL_CLI="$(command -v codex)" AF_EVAL_MODEL=gpt-5.6-luna make agent-eval
+```
+
+每个场景启动独立的只读客户端会话、stdio MCP 进程和本机临时 HTTP 服务，最多 90 秒、10 次服务端调用。只向模型提供合成数据。提案只在内存中计数，没有审批或执行路径。日志分别统计决策命中、证据核验通过及两者同时通过的比例，并记录错误提案尝试、服务端拦截及实际接受次数。详见[评测记录](docs/GOVERNANCE.md#诊断评测)。
+
 ### Agent 与人工联合调权
 
 已授权的 Agent 调用 `evaluate_weights` 时，先看 `Allowed`。若为 `false`，按 `Reason` 和 `NextStep` 处理，放弃旧方案。未通过鉴权的请求不返回诊断详情。
@@ -247,12 +257,12 @@ Web 模式下，配额准入明确拒绝或已确认结算但窗口无效时，�
 
 **终端人工审批联调**。不设置 `AF_AGENT_WEB` 时沿用以下流程。
 
-1. 审批人在本机终端保留控制权。把屏幕上的 `MCP stdio` 路径设为同一 Linux 环境下可信客户端的启动命令，无参数。临时启动器只带提案委托，不要复制内容、上传或交给不可信程序。Agent 只使用这六个 MCP 工具，不授予终端或审批凭证。
+1. 审批人在本机终端保留控制权。把屏幕上的 `MCP stdio` 路径设为同一 Linux 环境下可信客户端的启动命令，无参数。临时启动器只带提案委托，不要复制内容、上传或交给不可信程序。Agent 只使用这七个 MCP 工具，不授予终端或审批凭证。
 2. 等待 `Ready v1`，给 Agent 下达下面的任务。核对返回的提案 ID、证据、基线和影响。终端输入 `approve ID` 或 `reject ID`，按提示再次输入完整命令确认。批准后单独输入 `apply ID` 并确认。拒绝后原提案不可执行。
 3. 发布后自动同步并同条件复测 24 秒。出现 `Ready v2` 后输入 `verify ID` 并确认，让 Agent 用原 ID 读取结果。若建议恢复，要求它针对最新版本以 `Rollback=true` 另提原权重，重复人工审批、执行和复测。用 `quit` 正常结束并清理，会话数据随之删除。
 4. 普通调权须在第二窗结束后 5 分钟内完成审批和执行，提案本身另有 5 分钟期限。超时或证据失效时用 `measure` 重采两窗，原调权提案不能沿用。已执行但复测证据过期时重采后对原 ID 验证。操作结果不明确时先 `get_change ID` 核实。
 
-> 先用 list_pools 发现授权池，后续调用带上 PoolID。用 get_route 和 compare_instances 核对目标与生效版本、健康状态和两个完整窗口。引用证据 ID，比较上游首内容 P95、实际分流、单槽占用与网关平均 TTFT，区分注入延迟与模型耗时。证据不足时说明原因并停止。评估将慢端流量下调到两端均分的收益和风险，只有 evaluate_weights 允许时才以唯一 Nonce 调用 submit_proposal，交回 ID 等待人工操作。人工验证后用 get_change 核对生效版本和 Verification，按实测说明保留还是建议回滚，保留无收益或退化结论。
+> 先用 list_pools 发现授权池，后续调用带上 PoolID。用 inspect_pool 查两窗摘要与近期变更，如有 InvalidReason 就放弃旧方案。用 get_route 和 compare_instances 核对目标与生效版本、健康状态和两个完整窗口。引用证据 ID，比较上游首内容 P95、实际分流、单槽占用与网关平均 TTFT，区分注入延迟与模型耗时。证据不足时说明原因并停止。评估将慢端流量下调到两端均分的收益和风险，只有 evaluate_weights 允许时才以唯一 Nonce 调用 submit_proposal，交回 ID 等待人工操作。人工验证后用 get_change 核对生效版本和 Verification，按实测说明保留还是建议回滚，保留无收益或退化结论。
 
 ## 验证
 

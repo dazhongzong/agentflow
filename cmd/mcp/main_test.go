@@ -35,10 +35,13 @@ func TestTools(t *testing.T) {
 	}
 	defer cs.Close()
 	tools, err := cs.ListTools(ctx, nil)
-	if err != nil || len(tools.Tools) != 6 {
+	if err != nil || len(tools.Tools) != 7 {
 		t.Fatal("wrong tool surface")
 	}
 	for _, tool := range tools.Tools {
+		if tool.Annotations == nil || tool.Annotations.ReadOnlyHint != (tool.Name != "submit_proposal") {
+			t.Fatal("incorrect read-only hint", tool.Name)
+		}
 		if tool.Name == "approve" || tool.Name == "apply" {
 			t.Fatal("human tool exposed")
 		}
