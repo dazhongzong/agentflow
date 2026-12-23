@@ -177,6 +177,20 @@ make qwen
 
 ### Agent 与人工联合调权
 
+已授权的 Agent 调用 `evaluate_weights` 时，先看 `Allowed`。若为 `false`，按 `Reason` 和 `NextStep` 处理，放弃旧方案。未通过鉴权的请求不返回诊断详情。
+
+| Reason | 处理方式 |
+| --- | --- |
+| `version_conflict` | 用 `get_route` 核对目标版本和生效版本，等同步完成后重新评估。 |
+| `stale_evidence` | 证据 ID 已变。用 `compare_instances` 获取最新两窗，重新判断。 |
+| `clock_anomaly`、`window_discontinuity`、`evidence_expired` | 检查时钟及采样连续性，重新采集两个完整窗口。最新窗口结束超过 5 分钟即过期。 |
+| `invalid_window`、`insufficient_samples` | 检查错误和样本数，使用新请求补采两窗。禁止重放结果未知的请求。 |
+| `instance_unhealthy`、`insufficient_capacity` | 暂停调权，检查探活、熔断和接收端余量。 |
+| `latency_gap_insufficient`、`invalid_weight_step` | 未达到持续延迟差要求时继续观察。单次流量占比变化须大于 0 且不超过 20 个百分点。 |
+| `policy_or_evidence_blocked` | 核对路由策略、候选权重和上次变更的复测结果。 |
+
+数据库时间回拨或与网关时钟相差超过 3 秒时，服务仍直接拒绝操作。评估通过后，提交、审批和执行各阶段仍会重新校验。
+
 在有独立控制终端的 Linux/WSL 上沿用双端点环境变量，运行 `make agent-demo`。这是约 20 分钟的隔离会话，启动临时数据库、两个真实 Qwen 进程和本地网关。Qwen 承载业务流量，分析由支持 stdio MCP 的外部 Agent 完成。这里依赖同机可信环境，工具权限不能隔离同一系统用户下的恶意进程。全程保持 A 的 750 ms 注入，窗口间暂停业务请求，健康检查继续。
 
 **Web 人工审批联调**。在已配置 0.6B 的同一终端运行 `AF_AGENT_WEB=1 make agent-demo`，使用输出的临时 Web 地址和文件路径。此模式使用隔离的双 Qwen CPU 池和独立临时数据库，常规站点的账户和凭证不通用。
@@ -186,6 +200,8 @@ make qwen
 3. 等自动复测并出现 `Ready v2`，重新查看同一变更，确认 `verify ID`。Agent 在 MCP 调用 `get_change` 回读验证结论。完成回读后，在 reviewer 文件同目录执行 `touch finish` 结束；只有当前生效版本存在已验证变更才算通过。超时或退出后销毁隔离数据。审批与复测各自受证据、权限和版本约束，不要在此期间并行压测。
 
 Web 模式下，配额准入明确拒绝或已确认结算但窗口无效时，丢弃两窗并用新请求重测，连续三组无效就停止。证据过期或连续性丢失时也需要重测。任何执行结果未知的请求都不会自动重放。当前 WSL2 实测完成了临时 Web 审批身份登记、双 Qwen 基线测量和 Agent 通过 stdio MCP 的路由查询、证据读取与评估。评估返回 `stale_evidence`；后续观测到时钟回拨、空窗和准入 503，未提交本轮提案或完成人工批准、执行、复测验证。下方历史记录使用终端审批。
+
+2026-12-23 在 WSL2 上用本地 Qwen3-0.6B 重跑 `make qwen-pair`，三次均停在基线阶段。第一次没有完整窗口，原因未确定。第二次有一笔账本处理耗时 158 ms，超过 100 ms 上限。第三次相邻采样的单调时钟前进 2.009 秒，系统时间前进 7.940 秒，差值超过 1 秒，采样器报告 `clock_anomaly` 并清空窗口。三次都没有发布新权重，无法报告调权收益。这组自动测试与上面的 Web 联调相互独立。
 
 **终端人工审批联调**。不设置 `AF_AGENT_WEB` 时沿用以下流程。
 

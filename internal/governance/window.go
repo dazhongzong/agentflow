@@ -45,10 +45,12 @@ type Window struct {
 	Invalid                     bool
 }
 type Evidence struct {
-	QwenDemo bool `json:",omitempty"`
-	ID       string
-	Version  int64
-	Windows  [2]Window
+	// Transient recorder state, never persisted as proposal evidence.
+	interruption string
+	QwenDemo     bool `json:",omitempty"`
+	ID           string
+	Version      int64
+	Windows      [2]Window
 }
 type Recorder struct {
 	qwenDemo          bool
@@ -138,9 +140,13 @@ func (r *Recorder) observe(now time.Time, s routing.Snapshot, reviewing bool) {
 	gap := now.Sub(r.lastSample)
 	wallGap := now.Round(0).Sub(r.lastSample.Round(0))
 	r.lastSample = now
-	if gap < 0 || gap > 4*time.Second || (gap-wallGap).Abs() > time.Second || s.Version != r.latest.Version || s.Draining != 0 || r.start.IsZero() {
+	clockJump := wallGap < 0 || gap < 0 || (gap-wallGap).Abs() > time.Second
+	if clockJump || gap > 4*time.Second || s.Version != r.latest.Version || s.Draining != 0 || r.start.IsZero() {
 		r.start = now
 		r.latest = Evidence{Version: s.Version, QwenDemo: r.qwenDemo}
+		if clockJump {
+			r.latest.interruption = "clock_anomaly"
+		}
 		r.current = Window{}
 		r.dropped.Store(false)
 		return
@@ -174,14 +180,22 @@ func (r *Recorder) observe(now time.Time, s routing.Snapshot, reviewing bool) {
 	r.index++
 	r.latest.Windows = [2]Window{r.latest.Windows[1], r.current}
 	r.latest.ID = rand.Text()
+	r.latest.interruption = ""
 	r.start = now
 	r.current = Window{}
 }
 func (r *Recorder) read() Evidence {
+	return r.readAt(time.Now())
+}
+
+func (r *Recorder) readAt(now time.Time) Evidence {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	e := r.latest
-	if r.dropped.Load() || r.current.Invalid || time.Since(r.lastSample) > 4*time.Second {
+	if r.dropped.Load() || r.current.Invalid || now.Sub(r.lastSample) > 4*time.Second {
+		if now.Sub(r.lastSample) > 4*time.Second {
+			e.interruption = "window_discontinuity"
+		}
 		e.ID = ""
 		e.Windows[1].Invalid = true
 	}
@@ -189,26 +203,53 @@ func (r *Recorder) read() Evidence {
 }
 
 func fresh(e Evidence, now time.Time) bool {
-	gap := e.Windows[1].End.Sub(e.Windows[0].End)
-	age := now.Sub(e.Windows[1].End)
+	return freshnessReason(e, now) == ""
+}
+
+func freshnessReason(e Evidence, now time.Time) string {
+	first, last := e.Windows[0], e.Windows[1]
+	gap := last.End.Sub(first.End)
+	age := now.Sub(last.End)
+	switch {
+	case e.interruption != "":
+		return e.interruption
+	case age < 0:
+		return "clock_anomaly"
+	case first.End.IsZero() || last.End.IsZero() || gap < e.duration() || gap > e.duration()+3*time.Second:
+		return "window_discontinuity"
+	case age > 5*time.Minute:
+		return "evidence_expired"
+	case e.ID == "" || first.Invalid || last.Invalid:
+		return "invalid_window"
+	}
 	if e.QwenDemo {
 		for _, w := range e.Windows {
 			if w.Requests != 6 || w.TTFTCount != 6 || w.Errors != 0 || w.A.Success+w.B.Success != 6 || w.A.Attempts+w.B.Attempts != 6 || w.A.Success < 2 || w.B.Success < 2 || w.Total.P95() == 201 {
-				return false
+				return "insufficient_samples"
 			}
 		}
 	}
-	return e.ID != "" && gap >= e.duration() && gap <= e.duration()+3*time.Second && age >= 0 && age <= 5*time.Minute && !e.Windows[0].Invalid && !e.Windows[1].Invalid
+	return ""
 }
 
 func safe(s routing.Snapshot, e Evidence, a, b int, now time.Time) bool {
-	if !fresh(e, now) || s.Strategy != routing.Weighted || s.Draining != 0 || len(s.Instances) != 2 || e.Version != s.Version || e.ID == "" || a < 1 || b < 1 || a > 1000 || b > 1000 {
-		return false
+	return adjustmentReason(s, e, a, b, now) == ""
+}
+
+func adjustmentReason(s routing.Snapshot, e Evidence, a, b int, now time.Time) string {
+	if e.Version != s.Version {
+		return "version_conflict"
+	}
+	if reason := freshnessReason(e, now); reason != "" {
+		return reason
+	}
+	if s.Strategy != routing.Weighted || s.Draining != 0 || len(s.Instances) != 2 || a < 1 || b < 1 || a > 1000 || b > 1000 {
+		return "policy_or_evidence_blocked"
 	}
 	x, y := s.Instances[0], s.Instances[1]
 	for _, i := range s.Instances {
 		if !i.Healthy || i.Open || i.HalfOpen || i.Trial || i.LastProbe.After(now) || now.Sub(i.LastProbe) > 12*time.Second {
-			return false
+			return "instance_unhealthy"
 		}
 	}
 	delta := a*y.Weight - b*x.Weight
@@ -217,32 +258,41 @@ func safe(s routing.Snapshot, e Evidence, a, b int, now time.Time) bool {
 		receiver = x
 	}
 	if receiver.Capacity <= 0 || receiver.Inflight*4 >= receiver.Capacity*3 {
-		return false
+		return "insufficient_capacity"
 	}
 	if delta == 0 || 5*max(delta, -delta) > (a+b)*(x.Weight+y.Weight) {
-		return false
+		return "invalid_weight_step"
 	}
 	for _, w := range e.Windows {
 		slow, fast, capacity, weight := w.A, w.B, y.Capacity, b
 		if delta > 0 {
 			slow, fast, capacity, weight = w.B, w.A, x.Capacity, a
 		}
-		if fast.Attempts == 0 || fast.First.P95() == 201 || w.Invalid || w.End.After(now) || slow.Success < e.minimum() || fast.Success < e.minimum() || w.Errors != 0 || (slow.First.P95()-fast.First.P95()-1)*e.binMS() < 50 {
-			return false
+		if fast.Attempts == 0 || slow.Success < e.minimum() || fast.Success < e.minimum() {
+			return "insufficient_samples"
+		}
+		if fast.First.P95() == 201 || w.Invalid || w.End.After(now) || w.Errors != 0 {
+			return "invalid_window"
+		}
+		if (slow.First.P95()-fast.First.P95()-1)*e.binMS() < 50 {
+			return "latency_gap_insufficient"
 		}
 		if e.QwenDemo {
-			if receiver.Inflight != 0 || fast.HeldMS <= 0 || fast.HeldMS >= float64(e.duration().Milliseconds())*.75 {
-				return false
+			if fast.HeldMS <= 0 {
+				return "invalid_window"
+			}
+			if receiver.Inflight != 0 || fast.HeldMS >= float64(e.duration().Milliseconds())*.75 {
+				return "insufficient_capacity"
 			}
 		} else if fast.Peak*4 >= capacity*3 {
-			return false
+			return "insufficient_capacity"
 		}
 		predicted := float64(w.Requests*weight) / float64(a+b) * fast.HeldMS / float64(fast.Attempts) / float64(e.duration().Milliseconds())
 		if predicted >= float64(capacity)*.75 {
-			return false
+			return "insufficient_capacity"
 		}
 	}
-	return true
+	return ""
 }
 
 func verify(before, after Evidence) string {

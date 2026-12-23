@@ -198,8 +198,13 @@ func reviewWeb(t *testing.T, ctx context.Context, bin, addr, delegate string, s 
 				break
 			}
 			s.observe(time.Now(), snap, true)
-			if s.read().ID != e.ID || time.Since(e.Windows[1].End) > 5*time.Minute {
-				fmt.Println("Evidence invalidated or expired. Discarding both windows.")
+			current := s.read()
+			reason := freshnessReason(current, time.Now())
+			if current.ID != e.ID && reason == "" {
+				reason = "stale_evidence"
+			}
+			if reason != "" {
+				fmt.Printf("Discarding both windows: %s. %s\n", reason, nextStep(reason))
 				break
 			}
 		}

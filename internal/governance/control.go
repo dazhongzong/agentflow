@@ -49,6 +49,7 @@ type Reply struct {
 	Evidence           Evidence
 	Allowed            bool
 	Reason             string
+	NextStep           string `json:",omitempty"`
 	ShareA             float64
 	Change             *Change
 }
@@ -198,24 +199,34 @@ func (s *Service) Do(ctx context.Context, token, action string, in Input) (reply
 	}
 	s.watermark = now
 	current := r.Target == r.Route.Version && r.Route.Draining == 0
-	eligible := func(base int64, a, b int, e Evidence, rollback, recovery bool) bool {
+	blockReason := func(base int64, a, b int, e Evidence, rollback, recovery bool) string {
+		const blocked = "policy_or_evidence_blocked"
 		if recovery {
 			// Only restore the exact still-serving version, never arbitrary weights.
 			x := r.Route
-			return !rollback && base == r.Target && base > x.Version && x.Draining == 0 && x.Strategy == routing.Weighted && len(x.Instances) == 2 && x.Instances[0].Weight == a && x.Instances[1].Weight == b
+			if !rollback && base == r.Target && base > x.Version && x.Draining == 0 && x.Strategy == routing.Weighted && len(x.Instances) == 2 && x.Instances[0].Weight == a && x.Instances[1].Weight == b {
+				return ""
+			}
+			return blocked
 		}
 		if !current || base != r.Target {
-			return false
+			return "version_conflict"
 		}
 		if rollback {
 			var ok bool
-			return r.Route.Strategy == routing.Weighted && tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM route_versions WHERE version=$1 AND a=$2 AND b=$3 AND NOT EXISTS (SELECT 1 FROM route_changes WHERE applied=$1+1 AND recovery))", base-1, a, b).Scan(&ok) == nil && ok
+			if r.Route.Strategy == routing.Weighted && tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM route_versions WHERE version=$1 AND a=$2 AND b=$3 AND NOT EXISTS (SELECT 1 FROM route_changes WHERE applied=$1+1 AND recovery))", base-1, a, b).Scan(&ok) == nil && ok {
+				return ""
+			}
+			return blocked
 		}
 		var pending bool
 		if tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM route_changes WHERE applied=$1 AND NOT recovery AND NOT rollback AND coalesce(verification->>'Result','')!='improved')", base).Scan(&pending) != nil || pending {
-			return false
+			return blocked
 		}
-		return e.QwenDemo == s.qwenDemo && e.ID == r.Evidence.ID && safe(r.Route, e, a, b, now)
+		if e.QwenDemo != s.qwenDemo || e.ID != r.Evidence.ID {
+			return blocked
+		}
+		return adjustmentReason(r.Route, e, a, b, now)
 	}
 	var change Change
 	var proposer string
@@ -223,17 +234,23 @@ func (s *Service) Do(ctx context.Context, token, action string, in Input) (reply
 	case "get_route", "compare_instances":
 		return r, nil
 	case "evaluate_weights", "submit_proposal":
-		r.Allowed = in.Evidence == r.Evidence.ID && eligible(in.Base, in.A, in.B, r.Evidence, in.Rollback, in.Recovery)
 		switch {
 		case in.Base != r.Target || (!current && !in.Recovery):
 			r.Reason = "version_conflict"
 		case in.Evidence != r.Evidence.ID:
 			r.Reason = "stale_evidence"
-		case !r.Allowed:
-			r.Reason = "policy_or_evidence_blocked"
+			if r.Evidence.ID == "" && !in.Rollback && !in.Recovery {
+				r.Reason = freshnessReason(r.Evidence, now)
+			}
 		default:
+			r.Reason = blockReason(in.Base, in.A, in.B, r.Evidence, in.Rollback, in.Recovery)
+			r.Allowed = r.Reason == ""
+		}
+		if r.Allowed {
 			r.Reason = "eligible"
 			r.ShareA = float64(in.A) / float64(in.A+in.B)
+		} else {
+			r.NextStep = nextStep(r.Reason)
 		}
 		if action == "evaluate_weights" {
 			return r, nil
@@ -328,7 +345,7 @@ func (s *Service) Do(ctx context.Context, token, action string, in Input) (reply
 		}
 		r.Route = s.Pool.Snapshot()
 		r.Evidence = s.read()
-		if action != "reject" && !eligible(change.Base, change.A, change.B, change.Evidence, change.Rollback, change.Recovery) {
+		if action != "reject" && blockReason(change.Base, change.A, change.B, change.Evidence, change.Rollback, change.Recovery) != "" {
 			return Reply{}, Denied
 		}
 		switch action {
@@ -360,4 +377,27 @@ func (s *Service) Do(ctx context.Context, token, action string, in Input) (reply
 		return Reply{}, Denied
 	}
 	return r, tx.Commit()
+}
+
+func nextStep(reason string) string {
+	switch reason {
+	case "version_conflict":
+		return "Read get_route again and evaluate against the active version after synchronization."
+	case "stale_evidence":
+		return "Discard the old plan. Read compare_instances and evaluate the latest evidence."
+	case "clock_anomaly":
+		return "Check clock synchronization, then collect two new consecutive windows."
+	case "window_discontinuity", "evidence_expired", "invalid_window", "insufficient_samples":
+		return "Collect two new consecutive valid windows. Never replay requests with unknown outcomes."
+	case "insufficient_capacity":
+		return "Do not shift traffic. Check receiver headroom before collecting new evidence."
+	case "instance_unhealthy":
+		return "Check health probes and circuit breakers before reevaluating."
+	case "invalid_weight_step":
+		return "Choose a nonzero traffic shift of at most 20 percentage points."
+	case "latency_gap_insufficient":
+		return "Keep current weights and observe latency over both windows."
+	default:
+		return "Check routing policy and previous change verification before reevaluating."
+	}
 }

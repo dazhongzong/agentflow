@@ -212,7 +212,11 @@ func TestQwenPair(t *testing.T) {
 	sample := func() {
 		snap := pool.Snapshot()
 		now := time.Now()
+		previous := s.lastSample
 		s.sample(now, snap)
+		if s.start.Equal(now) && s.latest.ID == "" {
+			t.Logf("sampling reset: monotonic=%s wall=%s version=%d draining=%d reason=%s", now.Sub(previous), now.Round(0).Sub(previous.Round(0)), snap.Version, snap.Draining, freshnessReason(s.readAt(now), now))
+		}
 		for _, x := range snap.Instances {
 			if !x.Healthy || x.Open || x.HalfOpen || x.Trial || now.Sub(x.LastProbe) > 12*time.Second {
 				t.Logf("invalid probe: %+v", x)
@@ -246,7 +250,15 @@ func TestQwenPair(t *testing.T) {
 				time.Sleep(time.Until(next))
 			}
 			sample()
-			w := s.read().Windows[1]
+			e := s.read()
+			w := e.Windows[1]
+			if w.End.IsZero() {
+				t.Logf("missing window: v%d elapsed=%s reason=%s", version, time.Since(start), freshnessReason(e, time.Now()))
+				if web {
+					return Evidence{}
+				}
+				t.Fatal("no completed measurement window")
+			}
 			t.Logf("v%d A:B=%d:%d upstream P95 bins(ms)=%d:%d TTFT mean=%.2fms occupied=%.1f%%/%.1f%% invalid=%t", version, w.A.Primary, w.B.Primary, w.A.FirstP95MS, w.B.FirstP95MS, w.TTFTMS/6, w.A.HeldMS/120, w.B.HeldMS/120, w.Invalid)
 			if web && (w.Invalid || w.Requests != 6 || w.TTFTCount != 6) {
 				return Evidence{}

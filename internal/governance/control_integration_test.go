@@ -209,6 +209,20 @@ func TestGovernance(t *testing.T) {
 	replay(1, false)
 	in := Input{Base: 1, A: 1, B: 1, Evidence: tool("compare_instances", Input{}).Evidence.ID, Nonce: rand.Text()}
 	deny(grant(user(), "read"), "submit_proposal", in)
+	deny("invalid", "evaluate_weights", in)
+	for _, tc := range []struct {
+		base       int64
+		id, reason string
+	}{
+		{0, in.Evidence, "version_conflict"}, {1, "superseded", "stale_evidence"},
+	} {
+		bad := in
+		bad.Base, bad.Evidence = tc.base, tc.id
+		if out := tool("evaluate_weights", bad); out.Allowed || out.Reason != tc.reason || out.NextStep == "" {
+			t.Fatalf("evaluation: %v %q %q", out.Allowed, out.Reason, out.NextStep)
+		}
+		deny(delegate, "submit_proposal", bad)
+	}
 	if !tool("evaluate_weights", in).Allowed {
 		t.Fatal("evaluation")
 	}
