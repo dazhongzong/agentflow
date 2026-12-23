@@ -291,6 +291,102 @@ func TestGovernance(t *testing.T) {
 	if call(human.Credential, "approve", pending).Change.ProposerGrant == "" {
 		t.Fatal("missing grant")
 	}
+	t.Run("pool isolation and membership", func(t *testing.T) {
+		open := func(name string, n int) *Service {
+			var items []routing.Endpoint
+			for _, x := range namedSnapshot(n, time.Now()).Instances {
+				items = append(items, endpoint(x.ID, x.Weight))
+			}
+			p, err := routing.New(items, routing.Weighted, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			service, err := OpenPool(ctx, database.SQL, name, p, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			probe, stop := context.WithCancel(ctx)
+			t.Cleanup(stop)
+			go p.Probe(probe)
+			deadline := time.Now().Add(3 * time.Second)
+			for {
+				ready := true
+				for _, x := range p.Snapshot().Instances {
+					ready = ready && !x.LastProbe.IsZero()
+				}
+				if ready {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("probe timeout")
+				}
+				time.Sleep(time.Millisecond)
+			}
+			return service
+		}
+		name := "pool.mock"
+		named := open(name, 2)
+		other := open("other", 2)
+		_, token, err := EnrollPool(ctx, database.SQL, proposer.UserID, "propose", name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err = EnrollPool(ctx, database.SQL, human.UserID, "approve", name); err != nil {
+			t.Fatal(err)
+		}
+		g := gin.New()
+		RegisterPools(g, map[string]*Service{name: named, "other": other})
+		h := httptest.NewServer(g)
+		defer h.Close()
+		tools := connectMCP(t, ctx, strings.TrimPrefix(h.URL, "http://"), token)
+		if out := tools("list_pools", Input{}); len(out.Pools) != 1 || out.Pools[0] != name {
+			t.Fatal(out.Pools)
+		}
+		if _, err = named.Do(ctx, delegate, "get_route", Input{}); err == nil {
+			t.Fatal("old grant crossed pools")
+		}
+		if _, err = other.Do(ctx, token, "get_route", Input{}); err == nil {
+			t.Fatal("grant crossed pools")
+		}
+		recordWindows(&named.Recorder, named.Pool.Snapshot(), time.Now())
+		read := tools("compare_instances", Input{PoolID: name})
+		proposal := Input{PoolID: name, Base: 1, Weights: map[string]int{"node-0": 1, "node-1": 1}, Evidence: read.Evidence.ID, Nonce: rand.Text()}
+		if result := tools("evaluate_weights", proposal); !result.Allowed {
+			t.Fatal(result.Reason)
+		}
+		change := tools("submit_proposal", proposal).Change
+		request := Input{ID: change.ID, PoolID: name}
+		if _, err = named.Do(ctx, human.Credential, "approve", request); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = named.Do(ctx, human.Credential, "apply", request); err != nil {
+			t.Fatal(err)
+		}
+		if err = named.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if named.Pool.Snapshot().Version != 2 || other.Pool.Snapshot().Version != 1 {
+			t.Fatal("version isolation")
+		}
+		recordWindows(&named.Recorder, named.Pool.Snapshot(), time.Now())
+		proposal.Base = 2
+		proposal.Nonce = rand.Text()
+		proposal.Evidence = named.read().ID
+		proposal.Rollback = true
+		proposal.Weights["node-0"] = 2
+		stale, err := named.Do(ctx, token, "submit_proposal", proposal)
+		if err != nil {
+			t.Fatal(err)
+		}
+		three := open(name, 3)
+		two := open(name, 2)
+		if three.Pool.Snapshot().Version != 3 || two.Pool.Snapshot().Version != 4 || two.read().ID != "" {
+			t.Fatal("membership epoch")
+		}
+		if _, err = two.Do(ctx, human.Credential, "approve", Input{ID: stale.Change.ID, PoolID: name}); err == nil {
+			t.Fatal("stale approval")
+		}
+	})
 	check(svc.RevokeOperator(ctx, proposer.TenantID, proposer.UserID))
 	deny(human.Credential, "apply", pending)
 	deny(delegate, "get_route", Input{})

@@ -106,6 +106,9 @@ func (m *Metrics) record(o *observation, status int, elapsed time.Duration) {
 	if o.localQwen {
 		record = m.OnQwen
 	}
+	if m.ByModel != nil {
+		record = m.ByModel[o.model]
+	}
 	if record != nil {
 		record(o.route, o.mode, o.outcome, o.ttft, elapsed, o.reserve+o.finish, o.admit, o.write, o.quotaFailed)
 	}

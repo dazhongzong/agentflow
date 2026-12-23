@@ -9,8 +9,8 @@ import (
 	"github.com/dazhongzong/agentflow/internal/routing"
 )
 
-// The default 60s profile uses 1ms bins. Only the isolated, single-slot
-// Qwen demo uses 20ms bins and two 12s windows with six requests each.
+// Mock uses 1ms bins; real models use 20ms bins. Only the isolated
+// Qwen demo uses two 12s windows with six requests each.
 // Last bucket includes overflow and cannot establish a latency difference.
 type Histogram [202]int
 
@@ -37,14 +37,18 @@ type Stats struct {
 	HeldMS                           float64
 }
 type Window struct {
-	End                         time.Time
-	Requests, Errors, TTFTCount int
-	TTFTMS                      float64
-	Total                       Histogram
-	A, B                        Stats
-	Invalid                     bool
+	QuotaDenied, AdmissionErrors, ProviderErrors int
+	Instances                                    map[string]*Stats `json:",omitempty"`
+	End                                          time.Time
+	Requests, Errors, TTFTCount                  int
+	TTFTMS                                       float64
+	Total                                        Histogram
+	A, B                                         Stats
+	Invalid                                      bool
 }
 type Evidence struct {
+	PoolID string `json:",omitempty"`
+	Real   bool   `json:",omitempty"`
 	// Transient recorder state, never persisted as proposal evidence.
 	interruption string
 	QwenDemo     bool `json:",omitempty"`
@@ -53,6 +57,9 @@ type Evidence struct {
 	Windows      [2]Window
 }
 type Recorder struct {
+	pool    string
+	members map[string]int
+	real    bool
 	// Only the disposable Qwen integration harness installs this clock.
 	demoClock         func(time.Time) time.Time
 	qwenDemo          bool
@@ -78,13 +85,13 @@ func (e Evidence) duration() time.Duration {
 	return time.Minute
 }
 func (e Evidence) binMS() int {
-	if e.QwenDemo {
+	if e.QwenDemo || e.Real {
 		return 20
 	}
 	return 1
 }
 func (e Evidence) minimum() int {
-	if e.QwenDemo {
+	if e.QwenDemo || e.Real {
 		return 2
 	}
 	return 100
@@ -102,6 +109,14 @@ func (r *Recorder) Record(trace routing.Trace, mode, outcome string, ttft, total
 	aID, bID := r.endpoints()
 	if outcome != "ok" {
 		w.Errors++
+		switch outcome {
+		case "quota_exceeded":
+			w.QuotaDenied++
+		case "quota_unavailable", "cluster_overloaded", "billing_unavailable":
+			w.AdmissionErrors++
+		case "upstream_timeout", "upstream_error", "model_unavailable":
+			w.ProviderErrors++
+		}
 	}
 	if cleanupFailed || (trace.Version != 0 && trace.Version != r.latest.Version) || outcome == "quota_unavailable" || outcome == "billing_unavailable" || ledger > 100*time.Millisecond || admit > 50*time.Millisecond || write > 50*time.Millisecond {
 		w.Invalid = true
@@ -112,7 +127,13 @@ func (r *Recorder) Record(trace routing.Trace, mode, outcome string, ttft, total
 	}
 	for i, a := range trace.Attempts {
 		s := &w.A
-		if a.Endpoint == bID {
+		if r.pool != "" {
+			s = w.Instances[a.Endpoint]
+			if s == nil {
+				w.Invalid = true
+				continue
+			}
+		} else if a.Endpoint == bID {
 			s = &w.B
 		} else if a.Endpoint != aID {
 			w.Invalid = true
@@ -137,6 +158,16 @@ func (r *Recorder) observationTime(now time.Time) time.Time {
 	return now
 }
 
+func (r *Recorder) resetWindow() {
+	r.current = Window{}
+	if r.pool != "" {
+		r.current.Instances = make(map[string]*Stats, len(r.members))
+		for id := range r.members {
+			r.current.Instances[id] = new(Stats)
+		}
+	}
+}
+
 func (r *Recorder) sample(now time.Time, s routing.Snapshot) {
 	r.observe(now, s, false)
 }
@@ -153,11 +184,11 @@ func (r *Recorder) observe(now time.Time, s routing.Snapshot, reviewing bool) {
 	clockJump := wallGap < 0 || gap < 0 || (gap-wallGap).Abs() > time.Second
 	if clockJump || gap > 4*time.Second || s.Version != r.latest.Version || s.Draining != 0 || r.start.IsZero() {
 		r.start = now
-		r.latest = Evidence{Version: s.Version, QwenDemo: r.qwenDemo}
+		r.latest = Evidence{Version: s.Version, QwenDemo: r.qwenDemo, PoolID: r.pool, Real: r.real}
 		if clockJump {
 			r.latest.interruption = "clock_anomaly"
 		}
-		r.current = Window{}
+		r.resetWindow()
 		r.dropped.Store(false)
 		return
 	}
@@ -165,7 +196,13 @@ func (r *Recorder) observe(now time.Time, s routing.Snapshot, reviewing bool) {
 		if !x.Healthy || x.Open || x.HalfOpen || x.Trial || now.Sub(x.LastProbe) > 12*time.Second {
 			r.current.Invalid = true
 		}
-		if i == 0 {
+		if r.pool != "" {
+			if st := r.current.Instances[x.ID]; st != nil {
+				st.Peak = max(st.Peak, x.Inflight)
+			} else {
+				r.current.Invalid = true
+			}
+		} else if i == 0 {
 			r.current.A.Peak = max(x.Inflight, r.current.A.Peak)
 		} else {
 			r.current.B.Peak = max(x.Inflight, r.current.B.Peak)
@@ -180,6 +217,9 @@ func (r *Recorder) observe(now time.Time, s routing.Snapshot, reviewing bool) {
 	if now.Sub(r.start) < r.latest.duration() {
 		return
 	}
+	for _, st := range r.current.Instances {
+		st.FirstP95MS = st.First.P95() * r.latest.binMS()
+	}
 	r.current.A.FirstP95MS = r.current.A.First.P95() * r.latest.binMS()
 	r.current.B.FirstP95MS = r.current.B.First.P95() * r.latest.binMS()
 	r.current.End = now
@@ -192,7 +232,7 @@ func (r *Recorder) observe(now time.Time, s routing.Snapshot, reviewing bool) {
 	r.latest.ID = rand.Text()
 	r.latest.interruption = ""
 	r.start = now
-	r.current = Window{}
+	r.resetWindow()
 }
 func (r *Recorder) read() Evidence {
 	return r.readAt(time.Now())
@@ -234,6 +274,23 @@ func freshnessReason(e Evidence, now time.Time) string {
 	}
 	if e.QwenDemo {
 		for _, w := range e.Windows {
+			if e.PoolID != "" {
+				if len(w.Instances) != 2 {
+					return "insufficient_samples"
+				}
+				var success, attempts int
+				for _, st := range w.Instances {
+					if st == nil || st.Success < 2 {
+						return "insufficient_samples"
+					}
+					success += st.Success
+					attempts += st.Attempts
+				}
+				if success != 6 || attempts != 6 || w.Requests != 6 || w.TTFTCount != 6 || w.Errors != 0 || w.Total.P95() == 201 {
+					return "insufficient_samples"
+				}
+				continue
+			}
 			if w.Requests != 6 || w.TTFTCount != 6 || w.Errors != 0 || w.A.Success+w.B.Success != 6 || w.A.Attempts+w.B.Attempts != 6 || w.A.Success < 2 || w.B.Success < 2 || w.Total.P95() == 201 {
 				return "insufficient_samples"
 			}
@@ -305,14 +362,28 @@ func adjustmentReason(s routing.Snapshot, e Evidence, a, b int, now time.Time) s
 	return ""
 }
 
+func completeSample(w Window, e Evidence, checkMinimum bool) bool {
+	if e.PoolID == "" {
+		return w.A.Primary+w.B.Primary == w.Requests && (!checkMinimum || w.A.Success >= e.minimum() && w.B.Success >= e.minimum())
+	}
+	n := 0
+	for _, x := range w.Instances {
+		if x == nil || x.Success < e.minimum() {
+			return false
+		}
+		n += x.Primary
+	}
+	return n == w.Requests
+}
+
 func verify(before, after Evidence) string {
-	if before.QwenDemo != after.QwenDemo {
+	if before.QwenDemo != after.QwenDemo || before.PoolID != after.PoolID || before.Real != after.Real {
 		return "insufficient"
 	}
 	result := "improved"
 	for i, w := range after.Windows {
 		b := before.Windows[i]
-		if w.A.Primary+w.B.Primary != w.Requests || b.A.Primary+b.B.Primary != b.Requests || w.TTFTCount == 0 || b.TTFTCount == 0 || w.Requests == 0 || b.Requests == 0 || w.Invalid || b.Invalid || w.Requests*10 < b.Requests*9 || w.Requests*10 > b.Requests*11 || w.Total.P95() == 201 || b.Total.P95() == 201 || w.A.Success < after.minimum() || w.B.Success < after.minimum() {
+		if !completeSample(w, after, true) || !completeSample(b, before, false) || w.TTFTCount == 0 || b.TTFTCount == 0 || w.Requests == 0 || b.Requests == 0 || w.Invalid || b.Invalid || w.Requests*10 < b.Requests*9 || w.Requests*10 > b.Requests*11 || w.Total.P95() == 201 || b.Total.P95() == 201 {
 			return "insufficient"
 		}
 		if float64(w.Errors)/float64(w.Requests) > float64(b.Errors)/float64(b.Requests)+.01 || w.Total.P95()*5 > b.Total.P95()*6 {

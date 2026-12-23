@@ -78,7 +78,7 @@ func reviewPair(t *testing.T, ctx context.Context, bin, addr, delegate, operator
 				continue
 			}
 			cmd := exec.CommandContext(ctx, filepath.Join(bin, "agentflow-govern"), args...)
-			cmd.Env = []string{"AF_HTTP_ADDR=" + addr, "AF_OPERATOR=" + operator}
+			cmd.Env = []string{"AF_POOL_ID=" + s.poolID(), "AF_HTTP_ADDR=" + addr, "AF_OPERATOR=" + operator}
 			cmd.Stdin, cmd.Stdout, cmd.Stderr = tty, tty, tty
 			if err := cmd.Run(); err != nil {
 				fmt.Fprintln(tty, "Check get_change before continuing. For stale evidence measure again and request a new proposal.")
@@ -149,7 +149,7 @@ func reviewWeb(t *testing.T, ctx context.Context, bin, addr, delegate string, s 
 			fmt.Println("No active Web user with that personnel ID. Replace the reviewer file with the ID from the governance page.")
 			return
 		}
-		if _, _, err = Enroll(ctx, s.DB, id, "approve"); err != nil {
+		if _, _, err = EnrollPool(ctx, s.DB, id, "approve", s.poolID()); err != nil {
 			t.Fatal(err)
 		}
 		enrolled = true

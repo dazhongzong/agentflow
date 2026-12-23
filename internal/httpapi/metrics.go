@@ -18,7 +18,9 @@ import (
 
 // Metrics owns a private registry. No tenant, credential, body, raw path or
 // request identifier is ever used as a label.
+type RecordFunc func(routing.Trace, string, string, time.Duration, time.Duration, time.Duration, time.Duration, time.Duration, bool)
 type Metrics struct {
+	ByModel                   map[string]RecordFunc
 	trend                     trafficTrend
 	pool                      *routing.Pool
 	workers                   map[string]func() (string, int)
