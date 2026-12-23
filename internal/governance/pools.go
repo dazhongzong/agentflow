@@ -156,6 +156,21 @@ func namedReason(s routing.Snapshot, e Evidence, weights map[string]int, now tim
 		if w.Requests == 0 || len(w.Instances) != len(prev) {
 			return "invalid_window"
 		}
+		if rollback && w.ProviderErrors > 0 {
+			attributed := 0
+			for id, st := range w.Instances {
+				if st == nil || st.ProviderErrors < 0 || st.ProviderErrors > st.Primary {
+					return "unattributed_provider_errors"
+				}
+				attributed += st.ProviderErrors
+				if st.ProviderErrors > 0 && next[id] >= prev[id] {
+					return "rollback_to_failing_instance"
+				}
+			}
+			if attributed != w.ProviderErrors {
+				return "unattributed_provider_errors"
+			}
+		}
 		slowestReceiver, fastestDonor := -1, 202
 		for _, x := range s.Instances {
 			id := x.ID
