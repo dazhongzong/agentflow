@@ -85,9 +85,17 @@ printf 'PostgreSQL server: %s\n' "$(psql -d agentflow -c 'SHOW server_version')"
 
 export AF_TEST_BINARY="$(realpath "$binary")"
 export AF_TEST_COMPOSE_PROJECT="$project" AF_TEST_COMPOSE_FILE="$(pwd)/deploy/compose/compose.yml"
-unset AF_GOVERNANCE AF_TEST_LOAD AF_METRICS_TOKEN AF_MOCK_TENANTS AF_MOCK_ROUTING
+unset AF_BUSINESS_CONFIG AF_GOVERNANCE AF_TEST_LOAD AF_METRICS_TOKEN AF_MOCK_TENANTS AF_MOCK_ROUTING
 unset AF_PLATFORM_ADMIN_ID AF_WEB AF_QWEN_TENANTS AF_QWEN17_TENANTS AF_QWEN4_TENANTS AF_QWEN_DEVICE AF_QWEN_RESIDENT AF_TEST_QWEN
 unset AF_TEST_QWEN_PAIR AF_AGENT_BIN
+business_test() {
+    go test -race -tags=integration -run "^TestBusiness$" -count=1 -timeout=45s -v ./cmd/api
+}
+if [[ "$mode" == business ]]; then
+    "$3" up
+    business_test
+    exit 0
+fi
 if [[ "$mode" == agent-demo ]]; then
     "$3" up
     AF_AGENT_BIN="$(realpath bin)" AF_TEST_QWEN_PAIR=1 go test -tags=integration -count=1 -timeout=22m -run "^TestQwenPair$" -v ./internal/governance
@@ -138,6 +146,8 @@ if [[ "$mode" == integration ]]; then
     "${compose[@]}" stop redis
 
     "$3" up
+    test "$( "$3" version)" = "migration version 9"
+    "$3" down
     test "$( "$3" version)" = "migration version 8"
     "$3" down
     test "$( "$3" version)" = "migration version 7"
@@ -209,6 +219,7 @@ if [[ "$mode" == integration ]]; then
     start_dependencies redis
     go test -race -tags=integration -run "^TestBilling" -count=1 -timeout=45s -v ./internal/billing ./internal/httpapi ./cmd/admin
     governance_test
+    business_test
     go test -race -tags=integration -run "^(TestGateway|TestWeb)$" -count=1 -timeout=30s -v ./tests/integration
 fi
 

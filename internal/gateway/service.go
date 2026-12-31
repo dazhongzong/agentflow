@@ -33,6 +33,7 @@ func NewService(registry *model.Registry, timeout time.Duration) *Service {
 func (s *Service) Models(tenant string) []string { return s.registry.IDs(tenant) }
 
 type Call struct {
+	Allowance    model.Allowance
 	Model        string
 	Stream       bool
 	IncludeUsage bool
@@ -51,7 +52,7 @@ func (s *Service) Prepare(tenant string, body io.Reader) (Call, error) {
 	}
 	logical := req.Model
 	req.Model = binding.Upstream
-	return Call{Model: logical, Stream: stream, IncludeUsage: usage, request: req, provider: binding.Provider}, nil
+	return Call{Allowance: binding.Allowance, Model: logical, Stream: stream, IncludeUsage: usage, request: req, provider: binding.Provider}, nil
 }
 
 func (c Call) OpenStream(ctx context.Context) (model.Stream, error) {

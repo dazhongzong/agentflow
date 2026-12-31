@@ -61,6 +61,14 @@ func (l *Limiter) keys(tenant string) []string {
 	return append(tenantKeys(tenant), l.globalKey)
 }
 
+// WithLimits changes only admission arguments, preserving Redis keys and global leases.
+func (l Limiter) WithLimits(rpm, tpm, inflight int) *Limiter {
+	l.limits.RPM = min(rpm, l.limits.RPM)
+	l.limits.TPM = min(tpm, l.limits.TPM)
+	l.limits.Inflight = min(inflight, l.limits.Inflight)
+	return &l
+}
+
 // Reserve grants execution at most once per server-generated request ID.
 func (l *Limiter) Reserve(ctx context.Context, tenant, id string) error {
 	return l.ReserveTokens(ctx, tenant, id, MockEstimate)

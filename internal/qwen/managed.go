@@ -19,13 +19,23 @@ type Managed struct {
 }
 
 func (p *Provider) Manage(parent context.Context, id string, log *slog.Logger) (*Managed, error) {
+	return p.manage(parent, id, log, p.cuda)
+}
+
+// ManageWarm keeps a prewarmed worker even while the router has disabled it.
+// Replacement workers must pass the same local inference check before PingContext succeeds.
+func (p *Provider) ManageWarm(parent context.Context, id string, log *slog.Logger) (*Managed, error) {
+	return p.manage(parent, id, log, true)
+}
+
+func (p *Provider) manage(parent context.Context, id string, log *slog.Logger, warm bool) (*Managed, error) {
 	ctx, cancel := context.WithCancel(parent)
 	m := &Managed{cancel: cancel, done: make(chan struct{})}
 	start := func() (*Resident, error) {
 		life, stop := context.WithCancel(ctx)
 		timer := time.AfterFunc(2*time.Minute, stop)
 		w, err := p.Start(life)
-		if err == nil && p.cuda {
+		if err == nil && warm {
 			_, err = w.Complete(life, model.CompletionRequest{Model: id, Messages: []model.Message{{Role: "user", Content: "Hi"}}})
 		}
 		if !timer.Stop() && err == nil {
