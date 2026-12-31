@@ -38,14 +38,18 @@ type Provider interface {
 	Complete(context.Context, CompletionRequest) (CompletionResponse, error)
 }
 
+type Allowance struct{ RPM, TPM, Inflight int }
+
 type Binding struct {
-	Upstream string
-	Provider Provider
+	Allowance Allowance
+	Upstream  string
+	Provider  Provider
 }
 
 type Registry struct {
 	mu      sync.RWMutex
 	mock    Binding
+	managed bool
 	tenants map[string]map[string]Binding
 }
 
@@ -109,6 +113,21 @@ const (
 
 func IsQwen(id string) bool { return id == QwenID || id == Qwen17ID || id == Qwen4ID }
 
+// Publish replaces grants and limits together. Existing calls retain their original lease.
+func (r *Registry) Publish(bindings map[string]Binding, grants map[string][]string, limits map[string]Allowance) {
+	next := NewRegistry(bindings, grants)
+	for tenant, entries := range next.tenants {
+		for id, b := range entries {
+			b.Allowance = limits[tenant]
+			entries[id] = b
+		}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.managed = true
+	r.tenants = next.tenants
+}
+
 // GrantMock is only called after a demo tenant commits.
 func (r *Registry) GrantMock(tenant string) {
 	if r.mock.Provider == nil {
@@ -116,6 +135,9 @@ func (r *Registry) GrantMock(tenant string) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.managed {
+		return
+	}
 	if r.tenants[tenant] == nil {
 		r.tenants[tenant] = map[string]Binding{}
 	}

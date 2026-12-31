@@ -24,12 +24,25 @@ import (
 //go:embed web
 var assets embed.FS
 
-func RegisterWeb(r *gin.Engine, db *gorm.DB, models *model.Registry, service *auth.Service, metrics *Metrics) error {
+type WebExtension func(admin, platform *gin.RouterGroup)
+
+func WebOperator(ctx context.Context) auth.Operator { return operator(ctx) }
+func WebBody(c *gin.Context, v any) bool            { return decodeBody(c, v, false) }
+func WebBearer(c *gin.Context) string               { return bearer(c.Request) }
+
+func RegisterWeb(r *gin.Engine, db *gorm.DB, models *model.Registry, service *auth.Service, metrics *Metrics, extensions ...WebExtension) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	platformID := strings.ToLower(os.Getenv("AF_PLATFORM_ADMIN_ID"))
-	if platformID != "" && !auth.ValidID(platformID) {
-		return errors.New("invalid AF_PLATFORM_ADMIN_ID")
+	admins := map[string]bool{}
+	for _, v := range strings.Split(strings.ToLower(os.Getenv("AF_PLATFORM_ADMIN_ID")), ",") {
+		id := strings.TrimSpace(v)
+		if id == "" {
+			continue
+		}
+		if !auth.ValidID(id) {
+			return errors.New("invalid AF_PLATFORM_ADMIN_ID")
+		}
+		admins[id] = true
 	}
 	var ids []string
 	if err := db.WithContext(ctx).Table("web_accounts").Pluck("tenant_id", &ids).Error; err != nil {
@@ -164,7 +177,7 @@ func RegisterWeb(r *gin.Engine, db *gorm.DB, models *model.Registry, service *au
 		})
 	}
 	admin := r.Group("/api/v1", keyAPI{service}.requireOperator)
-	registerPlatform(admin, db, models, platformID, metrics)
+	registerPlatform(admin, db, models, admins, metrics, extensions)
 	admin.POST("/logout", func(c *gin.Context) {
 		ctx := c.Request.Context()
 		a := operator(ctx)
@@ -217,7 +230,7 @@ func RegisterWeb(r *gin.Engine, db *gorm.DB, models *model.Registry, service *au
 		if policy.Paused {
 			ids = nil
 		}
-		c.JSON(200, gin.H{"account": account, "rows": rows, "models": ids, "platform": operator(ctx).UserID == platformID, "paused": policy.Paused})
+		c.JSON(200, gin.H{"account": account, "rows": rows, "models": ids, "platform": admins[operator(ctx).UserID], "business": len(extensions) > 0, "paused": policy.Paused})
 	})
 	return nil
 }

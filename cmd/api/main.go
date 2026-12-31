@@ -96,6 +96,10 @@ func run(logger *slog.Logger) (err error) {
 	mock := model.Mock{}
 	probeMock := func(ctx context.Context) error { return ctx.Err() }
 	multi := os.Getenv("AF_GOVERNANCE") == "pools"
+	managed := os.Getenv("AF_BUSINESS_CONFIG")
+	if managed != "" && managed != "1" || managed == "1" && (!multi || os.Getenv("AF_WEB") != "1") {
+		return errors.New("AF_BUSINESS_CONFIG=1 requires AF_WEB=1 and AF_GOVERNANCE=pools")
+	}
 	mockEndpoints := []routing.Endpoint{
 		{ID: "mock-a", Weight: 2, Capacity: cfg.Traffic.MockEndpointCapacity, Provider: mock, Probe: probeMock},
 		{ID: "mock-b", Weight: 1, Capacity: cfg.Traffic.MockEndpointCapacity, Provider: mock, Probe: probeMock},
@@ -121,7 +125,7 @@ func run(logger *slog.Logger) (err error) {
 	var probes []httpapi.Probe
 	for _, spec := range []struct{ id, prefix string }{{model.QwenID, "AF_QWEN"}, {model.Qwen17ID, "AF_QWEN17"}, {model.Qwen4ID, "AF_QWEN4"}} {
 		tenants := os.Getenv(spec.prefix + "_TENANTS")
-		if tenants == "" {
+		if tenants == "" && !(managed == "1" && os.Getenv(spec.prefix+"_DIR") != "") {
 			continue
 		}
 		p, err := qwen.New(os.Getenv("AF_QWEN_PYTHON"), os.Getenv(spec.prefix+"_DIR"))
@@ -142,8 +146,12 @@ func run(logger *slog.Logger) (err error) {
 				return err
 			}
 			var workers []routing.Endpoint
+			start := p.Manage
+			if managed == "1" {
+				start = p.ManageWarm
+			}
 			for _, m := range specs {
-				w, err := p.Manage(signals, spec.id, logger)
+				w, err := start(signals, spec.id, logger)
 				if err != nil {
 					return fmt.Errorf("start %s/%s: %w", spec.id, m.id, err)
 				}
@@ -167,6 +175,9 @@ func run(logger *slog.Logger) (err error) {
 			binding.Provider = w
 		}
 		bindings[spec.id] = binding
+		if tenants == "" {
+			continue
+		}
 		for _, id := range strings.Split(tenants, ",") {
 			id = strings.ToLower(strings.TrimSpace(id))
 			if !auth.ValidID(id) {
@@ -217,6 +228,7 @@ func run(logger *slog.Logger) (err error) {
 	if err := metrics.RegisterScrape(router, os.Getenv("AF_METRICS_TOKEN")); err != nil {
 		return errors.Join(err, listener.Close())
 	}
+	var extensions []httpapi.WebExtension
 	switch os.Getenv("AF_GOVERNANCE") {
 	case "":
 	case "pools":
@@ -244,6 +256,16 @@ func run(logger *slog.Logger) (err error) {
 			}
 		}
 		governance.RegisterPools(router, controls)
+		if managed == "1" {
+			ctx, cancel := context.WithTimeout(signals, 10*time.Second)
+			business, e := governance.OpenBusiness(ctx, database.SQL, models, bindings, controls, model.Allowance{RPM: cfg.Traffic.RPM, TPM: cfg.Traffic.TPM, Inflight: cfg.Traffic.Inflight}, grants)
+			cancel()
+			if e != nil {
+				return errors.Join(fmt.Errorf("business configuration: %w", e), listener.Close())
+			}
+			extensions = append(extensions, businessRoutes(database.GORM, business))
+			wg.Go(func() { business.Run(worker) })
+		}
 	case "single-mock":
 		pool, openErr := db.OpenPool(cfg.Database)
 		if openErr != nil {
@@ -271,7 +293,7 @@ func run(logger *slog.Logger) (err error) {
 	authService := auth.NewService(auth.NewPostgresStore(database.GORM))
 	httpapi.RegisterAuthRoutes(router, authService)
 	if os.Getenv("AF_WEB") == "1" {
-		if err := httpapi.RegisterWeb(router, database.GORM, models, authService, metrics); err != nil {
+		if err := httpapi.RegisterWeb(router, database.GORM, models, authService, metrics, extensions...); err != nil {
 			return errors.Join(err, listener.Close())
 		}
 	}

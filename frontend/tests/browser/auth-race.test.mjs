@@ -150,3 +150,98 @@ for (const order of ["AB", "BA"]) {
     });
   }
 }
+
+test("platform editor previews tenant changes and submits the exact reviewed revision", async (t) => {
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  page.setDefaultTimeout(10000);
+  const changes = [];
+  const ceiling = { RPM: 60, TPM: 300, Inflight: 4 };
+  const before = { ...ceiling, Models: [] };
+  const user = {
+    Name: "sample",
+    Slug: "example",
+    TenantID: "tenant-B",
+    UserID: "user-B",
+    Models: [],
+    Blocked: "",
+  };
+  const diff = { Tenant: user.TenantID, Before: before };
+  let version = 1;
+  await page.route("**/*", (route) => {
+    const req = route.request();
+    const path = new URL(req.url()).pathname;
+    if (path === "/api/v1/login")
+      return route.fulfill({
+        json: {
+          credential: "test-session",
+          user_id: "user-A",
+          tenant_id: "tenant-A",
+          expires_at: new Date(Date.now() + 3600000),
+        },
+      });
+    if (path === "/api/v1/billing")
+      return route.fulfill({
+        json: {
+          platform: true,
+          business: true,
+          models: [],
+          rows: [],
+          account: {},
+        },
+      });
+    if (path === "/api/v1/platform/overview")
+      return route.fulfill({ json: { business: true, users: [user] } });
+    if (path === "/api/v1/platform/config")
+      return route.fulfill({
+        json: {
+          Active: version,
+          Target: {
+            Version: version,
+            State: "active",
+            Diff: version === 1 ? {} : diff,
+          },
+          History: [],
+          Ceiling: ceiling,
+          Config: {
+            Members: { mock: { a: true, b: true } },
+            Tenants: version === 1 ? {} : { [user.TenantID]: diff.After },
+          },
+        },
+      });
+    if (path.startsWith("/api/v1/platform/config/")) {
+      const edit = req.postDataJSON();
+      changes.push([path, edit]);
+      diff.After = edit.Policy;
+      if (path.endsWith("/submit")) version++;
+      return route.fulfill({ json: diff });
+    }
+    const file = /^\/assets\/[\w.-]+\.(css|js)$/.test(path)
+      ? path.slice(1)
+      : "index.html";
+    return route.fulfill({ path: fileURLToPath(new URL(file, dist)) });
+  });
+  await page.goto("https://agentflow.test/admin/permissions");
+  await page.fill("#name", "admin");
+  await page.fill("#password", "example-password");
+  await page.click("fieldset button.primary");
+  await page
+    .getByRole("combobox", { name: /租户/ })
+    .selectOption(user.TenantID);
+  await page.getByRole("checkbox", { name: "mock" }).check();
+  await page.getByRole("spinbutton", { name: /每分钟请求/ }).fill("25");
+  await page.getByText("预览租户变更").click();
+  await page.getByText(/未授权.*→.*25 RPM/).waitFor();
+  assert.equal(changes.length, 1);
+  await page.getByText("确认发布", { exact: true }).click();
+  await page.getByRole("heading", { name: /生效 v2/ }).waitFor();
+  const expected = {
+    Base: 1,
+    Tenant: user.TenantID,
+    Policy: { ...ceiling, RPM: 25, Models: ["mock"] },
+  };
+  assert.deepEqual(changes, [
+    ["/api/v1/platform/config/preview", expected],
+    ["/api/v1/platform/config/submit", expected],
+  ]);
+});

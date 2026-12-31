@@ -68,14 +68,17 @@ func (t *trafficTrend) snapshot(now time.Time) []trafficBucket {
 	return out
 }
 
-func registerPlatform(admin *gin.RouterGroup, db *gorm.DB, models *model.Registry, id string, metrics *Metrics) {
+func registerPlatform(admin *gin.RouterGroup, db *gorm.DB, models *model.Registry, admins map[string]bool, metrics *Metrics, extensions []WebExtension) {
 	group := admin.Group("/platform", func(c *gin.Context) {
-		if id == "" || operator(c.Request.Context()).UserID != id {
+		if !admins[operator(c.Request.Context()).UserID] {
 			writeAuthError(c, auth.ErrForbidden)
 			return
 		}
 		c.Next()
 	})
+	for _, ext := range extensions {
+		ext(admin, group)
+	}
 	group.GET("/diagnostics", func(c *gin.Context) {
 		c.Header("Cache-Control", "no-store")
 		c.JSON(200, metrics.diagnostics(time.Now()))
@@ -115,7 +118,7 @@ func registerPlatform(admin *gin.RouterGroup, db *gorm.DB, models *model.Registr
 			writeAuthError(c, auth.ErrUnavailable)
 			return
 		}
-		c.JSON(200, gin.H{"users": users, "audit": audit, "more": more})
+		c.JSON(200, gin.H{"users": users, "audit": audit, "more": more, "business": len(extensions) > 0})
 	})
 	group.POST("/policy", func(c *gin.Context) {
 		var in struct {
@@ -139,7 +142,7 @@ func registerPlatform(admin *gin.RouterGroup, db *gorm.DB, models *model.Registr
 			if err := tx.Raw("SELECT user_id FROM web_accounts WHERE tenant_id=? FOR UPDATE", in.Tenant).Scan(&owner).Error; err != nil {
 				return auth.ErrUnavailable
 			}
-			if owner == "" || owner == id {
+			if owner == "" || admins[owner] {
 				return auth.ErrForbidden
 			}
 			block := *in.Blocked
@@ -165,7 +168,7 @@ func registerPlatform(admin *gin.RouterGroup, db *gorm.DB, models *model.Registr
 			if result.Error != nil || result.RowsAffected != 1 {
 				return auth.ErrUnavailable
 			}
-			return tx.Exec("INSERT INTO platform_audit(actor,tenant_id,resource,blocked) VALUES(?,?,?,?)", id, in.Tenant, in.Resource, block).Error
+			return tx.Exec("INSERT INTO platform_audit(actor,tenant_id,resource,blocked) VALUES(?,?,?,?)", operator(ctx).UserID, in.Tenant, in.Resource, block).Error
 		})
 		if err != nil {
 			writeAuthError(c, err)

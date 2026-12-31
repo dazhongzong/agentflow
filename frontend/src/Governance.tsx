@@ -1,3 +1,4 @@
+import { InstanceReview } from "./Business";
 import { useState } from "react";
 import { current, request, date } from "./api";
 import { Table, Page, CopyButton, useTask } from "./ui";
@@ -76,7 +77,7 @@ export function decisions(
       ? ["apply"]
       : ["approve", "reject"];
 }
-export default function Governance() {
+export default function Governance({ business }: { business?: boolean }) {
   const [grant, token] = useState(""),
     [id, identify] = useState(""),
     [review, mode] = useState(false);
@@ -199,6 +200,7 @@ export default function Governance() {
             </button>
           ))}
         </div>
+        {business && review && <InstanceReview />}
         <div className="filters">
           <button disabled={!review && !grant.trim()} onClick={discover}>
             读取授权池

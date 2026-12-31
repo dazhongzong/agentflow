@@ -1,3 +1,4 @@
+import { BusinessPanel } from "./Business";
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { admin, current, date, num } from "./api";
@@ -58,6 +59,7 @@ type Member = {
   Spent: number;
 };
 type Overview = {
+  business?: boolean;
   users: Member[] | null;
   more: boolean;
   audit:
@@ -365,7 +367,7 @@ function Access({ path, title }: { path: string; title: string }) {
       note={
         path === "/admin/audit"
           ? "最近 20 条平台操作"
-          : "Web 用户独占租户。停用账户会撤销登录并阻断业务密钥，暂停推理保留登录。模型开关受部署授权限制。"
+          : "Web 用户独占租户。停用账户会撤销登录并阻断业务密钥，暂停推理保留登录。模型屏蔽在授权后仍然生效。"
       }
     >
       {!data || error ? (
@@ -382,6 +384,9 @@ function Access({ path, title }: { path: string; title: string }) {
         />
       ) : (
         <>
+          {path === "/admin/permissions" && data.business && (
+            <BusinessPanel users={data.users || []} />
+          )}
           <input
             type="search"
             placeholder="筛选用户名、人员 ID 或租户"

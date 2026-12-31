@@ -46,6 +46,7 @@ type Pool struct {
 type endpointState struct {
 	inflight int
 
+	disabled   bool
 	unhealthy  bool
 	lastProbe  time.Time
 	failures   int
@@ -105,7 +106,7 @@ func (p *Pool) selectLease(now time.Time, exclude int, v *schedule) *lease {
 	var total int64
 	for i := range p.states {
 		s := &p.states[i]
-		if i == exclude || s.unhealthy || s.inflight >= p.endpoints[i].Capacity || now.Before(s.openUntil) || s.trial != nil {
+		if i == exclude || s.disabled || s.unhealthy || s.inflight >= p.endpoints[i].Capacity || now.Before(s.openUntil) || s.trial != nil {
 			continue
 		}
 		if p.strategy == LeastInflight {

@@ -61,7 +61,7 @@ func (p *Pool) Snapshot() Snapshot {
 	now := time.Now()
 	for i, s := range p.states {
 		e := p.endpoints[i]
-		v.Instances[i] = Instance{e.ID, p.current.weights[i], e.Capacity, s.inflight, s.lastProbe, !s.unhealthy, now.Before(s.openUntil), s.trial != nil, !s.openUntil.IsZero() && !now.Before(s.openUntil)}
+		v.Instances[i] = Instance{e.ID, p.current.weights[i], e.Capacity, s.inflight, s.lastProbe, !s.disabled && !s.unhealthy, now.Before(s.openUntil), s.trial != nil, !s.openUntil.IsZero() && !now.Before(s.openUntil)}
 	}
 	return v
 }

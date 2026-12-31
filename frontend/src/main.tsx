@@ -335,7 +335,7 @@ function Shell() {
           </PanelBoundary>
           <PanelBoundary key={path}>
             {govern ? (
-              <Governance />
+              <Governance business={data?.business} />
             ) : (
               office &&
               (platform ? (

@@ -128,7 +128,11 @@ func (api inferenceAPI) complete(c *gin.Context) {
 	if api.limiter != nil {
 		reserve, cancel := context.WithTimeout(ctx, time.Second)
 		started := time.Now()
-		err := api.limiter.ReserveTokens(reserve, principal.TenantID, id, estimate)
+		limiter := api.limiter
+		if a := call.Allowance; a.RPM != 0 {
+			limiter = limiter.WithLimits(a.RPM, a.TPM, a.Inflight)
+		}
+		err := limiter.ReserveTokens(reserve, principal.TenantID, id, estimate)
 		if o != nil {
 			o.admit = time.Since(started)
 		}

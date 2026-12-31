@@ -32,6 +32,7 @@ export type Billing = {
   models: string[] | null;
   rows: Entry[] | null;
   platform: boolean;
+  business?: boolean;
   paused: boolean;
 };
 

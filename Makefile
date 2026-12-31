@@ -95,7 +95,7 @@ web-local: build
 	$(WEB_COMPOSE) stop api
 	@AF_DATABASE_URL="postgres://agentflow:$${AF_POSTGRES_PASSWORD}@127.0.0.1:$${AF_POSTGRES_PORT:-5432}/agentflow?sslmode=disable" \
 	AF_REDIS_ADDR="127.0.0.1:$${AF_REDIS_PORT:-6379}" AF_HTTP_ADDR="127.0.0.1:$${AF_WEB_PORT:-8080}" \
-	AF_WEB=1 AF_GOVERNANCE=single-mock AF_QWEN_RESIDENT=1 AF_QUOTA_TPM="$${AF_QUOTA_TPM:-3000}" ./bin/agentflow-api
+	AF_WEB=1 AF_GOVERNANCE="$${AF_GOVERNANCE:-single-mock}" AF_QWEN_RESIDENT=1 AF_QUOTA_TPM="$${AF_QUOTA_TPM:-3000}" ./bin/agentflow-api
 
 # Explicit opt-in only. The live client uses its configured subscription.
 .PHONY: agent-eval

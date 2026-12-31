@@ -62,6 +62,32 @@ func limiter(t *testing.T, client *redis.Client, limits Limits) *Limiter {
 	return l
 }
 
+func TestQuotaTightenWithLiveLease(t *testing.T) {
+	ctx := t.Context()
+	client := redisClient(t)
+	tenant := tenantKey(t, client)
+	l := limiter(t, client, Limits{60, 300, 4, 64})
+	if err := l.Reserve(ctx, tenant, "before"); err != nil {
+		t.Fatal(err)
+	}
+	strict := l.WithLimits(60, 300, 1)
+	if err := strict.Reserve(ctx, tenant, "during"); !errors.Is(err, ErrExceeded) {
+		t.Fatalf("lost live lease: %v", err)
+	}
+	if err := l.Settle(ctx, tenant, "before", 3); err != nil {
+		t.Fatal(err)
+	}
+	if err := strict.Reserve(ctx, tenant, "after"); err != nil {
+		t.Fatal(err)
+	}
+	if err := strict.Settle(ctx, tenant, "after", 3); err != nil {
+		t.Fatal(err)
+	}
+	if relaxed := l.WithLimits(100, 500, 8); relaxed.limits != l.limits {
+		t.Fatal("exceeded deployment ceilings")
+	}
+}
+
 func TestQuotaMultiReplicaCompetition(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
